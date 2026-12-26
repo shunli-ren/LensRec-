@@ -1,0 +1,19 @@
+# 可选依赖：按需安装，不影响主程序启动
+# Windows Graphics Capture（抓全屏游戏 / DirectX 窗口）
+windows-capture>=1.2
+
+# Windows 自带 OCR（系统语言包需已安装）
+winocr>=0.0.15
+
+# Tesseract OCR 的 Python 封装（仍需单独安装 tesseract.exe）
+pytesseract>=0.3.10
+
+# 纯离线翻译（还需下载语言包：argos-translate 官方文档）
+argos-translate>=1.9
+
+# PaddleOCR 引擎（体积大、精度高，CPU 推理较慢）
+# paddleocr>=2.7
+# paddlepaddle>=2.6
+
+# 打包 exe
+# pyinstaller>=6.3

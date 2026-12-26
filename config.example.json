@@ -1,0 +1,176 @@
+{
+  "language": {
+    "source": "auto",
+    "target": "zh-CN"
+  },
+  "ocr": {
+    "engine": "rapidocr",
+    "min_confidence": 0.55,
+    "tesseract_cmd": "",
+    "paddle_lang": "ch",
+    "merge_lines": false,
+    "rapid_limit_side_len": 640,
+    "rapid_use_cls": false,
+    "max_width": 1024,
+    "rapid_threads": 3
+  },
+  "translate": {
+    "provider": "auto",
+    "timeout": 8,
+    "cache_enabled": true,
+    "fallback_online": true,
+    "fallback_google": false,
+    "auto_order": [
+      "google_free",
+      "reverso",
+      "mymemory",
+      "bing_free",
+      "deepl_free",
+      "libre",
+      "llm",
+      "lingva",
+      "youdao_free",
+      "sogou_free",
+      "baidu_api",
+      "youdao_api",
+      "tencent_api",
+      "caiyun_api",
+      "papago_api",
+      "deepl",
+      "ollama",
+      "argos",
+      "nllb"
+    ],
+    "llm": {
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "",
+      "model": "gpt-4o-mini"
+    },
+    "ollama": {
+      "base_url": "http://127.0.0.1:11434/v1",
+      "model": "qwen2.5:7b",
+      "timeout": 60
+    },
+    "deepl": {
+      "api_key": "",
+      "free_api": true
+    },
+    "baidu": {
+      "appid": "",
+      "key": ""
+    },
+    "youdao": {
+      "app_key": "",
+      "app_secret": ""
+    },
+    "tencent": {
+      "secret_id": "",
+      "secret_key": "",
+      "region": "ap-beijing",
+      "project_id": 0
+    },
+    "caiyun": {
+      "token": ""
+    },
+    "papago": {
+      "client_id": "",
+      "client_secret": ""
+    },
+    "libre": {
+      "url": "https://libretranslate.com",
+      "api_key": ""
+    },
+    "lingva": {
+      "url": "https://lingva.ml"
+    },
+    "argos": {
+      "from_code": "en",
+      "to_code": "zh"
+    },
+    "offline": {
+      "models_dir": "",
+      "device": "cpu",
+      "compute_type": "int8",
+      "argos_pivot_en": true
+    },
+    "max_attempts": 3
+  },
+  "capture": {
+    "interval_ms": 450,
+    "backend": "auto",
+    "change_threshold": 3.0,
+    "force_refresh_s": 15.0
+  },
+  "display": {
+    "mode": "translation",
+    "bg_alpha": 255,
+    "bg_color": "#0E1216",
+    "text_color": "#FFFFFF",
+    "outline": true,
+    "outline_color": "#000000",
+    "show_border": true,
+    "bar_collapsed": false,
+    "font_family": "Microsoft YaHei UI",
+    "font_scale": 1.0,
+    "max_font_px": 40,
+    "min_font_px": 10
+  },
+  "hotkeys": {
+    "enabled": true,
+    "toggle_passthrough": "Alt+Q",
+    "toggle_translate": "Alt+S",
+    "reselect": "Ctrl+Shift+R",
+    "toggle_hide": "Ctrl+Alt+Z",
+    "settings": "Alt+X",
+    "toggle_record": "F9",
+    "toolbox": "Alt+Shift+T",
+    "clipboard": "Alt+V",
+    "snapshot_translate": "F1"
+  },
+  "record": {
+    "format": "mp4",
+    "fps": 30,
+    "crf": 20,
+    "countdown_s": 3,
+    "auto_zoom": true,
+    "zoom_factor": 1.35,
+    "zoom_hold_ms": 1100,
+    "click_ripple": true,
+    "include_cursor": true,
+    "max_gif_width": 720,
+    "max_output_width": 0,
+    "max_duration_s": 0,
+    "watermark_time": false,
+    "watermark_text": "",
+    "copy_path_after_save": false,
+    "reveal_after_save": false,
+    "audio_system": true,
+    "audio_mic": false,
+    "audio_system_device": "",
+    "audio_mic_device": "",
+    "output_dir": "",
+    "ask_save_path": true,
+    "last_dir": "",
+    "last_rect": null,
+    "auto_throttle": true
+  },
+  "toolbox": {
+    "clipboard_enabled": true,
+    "clipboard_max": 200
+  },
+  "multi": {
+    "count": 3,
+    "counts": [3, 5, 6],
+    "gap": 14,
+    "margin": 18,
+    "start_translate": false,
+    "last_regions": [],
+    "last_grid_rects": []
+  },
+  "start_paused": true,
+  "target": {
+    "mode": "region",
+    "rect": null,
+    "hwnd": 0
+  }
+}

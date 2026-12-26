@@ -1,0 +1,26 @@
+# Python / 运行环境
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.spec
+
+# 构建产物（exe 请在 Releases 页面下载）
+build/
+dist/
+*.exe
+
+# 运行时生成的数据与用户私有配置（不要提交）
+config.json
+logs/
+cache/
+data/
+models/
+recordings/
+snapshots/
+*.log
+*.wav
+*.mp4
+*.webm
+*.gif
+*.webp
