@@ -41,6 +41,28 @@ AUDIO_FRAME_BYTES = AUDIO_CHANNELS * 2  # 16bit * 2ch
 
 MessageCallback = Optional[Callable[[str, bool], None]]
 
+# v1.8.2：全局共享 PyAudio 实例 + 生命周期锁（修复「一键开启全部录制」闪退的根因）。
+# 旧实现每个录制线程各自 pyaudio.PyAudio()，多个选区同时开始录制时多个线程并发执行
+# Pa_Initialize / Pa_OpenStream / Pa_Terminate，PortAudio/WASAPI 原生层会访问冲突崩溃
+# （0xC0000005）或卡死。现在全进程只初始化一次 PyAudio，设备枚举/打开/关闭/启动都在锁内
+# 串行执行；各录制会话的读线程只读自己的 stream，互不干扰，进程退出时不 terminate（由系统回收）。
+_PA_LOCK = threading.RLock()
+_SHARED_PA = None
+_SHARED_PYAUDIO = None
+_MUX_SEM = threading.Semaphore(2)   # 多路同时收尾时最多 2 路并行封装音频，避免瞬时 CPU 峰值
+
+
+def _get_shared_pa():
+    """返回全进程唯一的 (PyAudio 实例, pyaudiowpatch 模块)；首次调用时在锁内初始化。"""
+    global _SHARED_PA, _SHARED_PYAUDIO
+    with _PA_LOCK:
+        if _SHARED_PA is None:
+            import pyaudiowpatch as pyaudio
+            pa = pyaudio.PyAudio()   # 只在这里初始化一次，且全程串行
+            _SHARED_PA = pa
+            _SHARED_PYAUDIO = pyaudio
+        return _SHARED_PA, _SHARED_PYAUDIO
+
 
 # ---------------------------------------------------------------------
 # 纯函数：下混 / 重采样（单元测试可直接调用）
@@ -128,40 +150,32 @@ def list_audio_devices() -> Tuple[List[str], List[str]]:
 
     任何异常都返回空列表，绝不让设置面板因声卡驱动问题打不开。
     """
-    try:
-        import pyaudiowpatch as pyaudio
-        pa = pyaudio.PyAudio()
-    except Exception as exc:  # noqa: BLE001
-        log.debug("初始化音频设备枚举失败: %s", exc)
-        return [], []
     loops: List[str] = []
     mics: List[str] = []
     try:
-        wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
-        hi = int(wasapi["index"])
-        for i in range(pa.get_device_count()):
-            try:
-                d = pa.get_device_info_by_index(i)
-            except Exception:
-                continue
-            if int(d.get("hostApi", -1) or -1) != hi:
-                continue
-            name = str(d.get("name", "") or "").strip()
-            if not name:
-                continue
-            if bool(d.get("isLoopbackDevice")):
-                if name not in loops:
-                    loops.append(name)
-            elif int(d.get("maxInputChannels", 0) or 0) > 0:
-                if name not in mics:
-                    mics.append(name)
+        # v1.8.2：复用全局共享 PyAudio，不 terminate；枚举期间持锁，避免与正在开始的录制并发
+        with _PA_LOCK:
+            pa, pyaudio = _get_shared_pa()
+            wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
+            hi = int(wasapi["index"])
+            for i in range(pa.get_device_count()):
+                try:
+                    d = pa.get_device_info_by_index(i)
+                except Exception:
+                    continue
+                if int(d.get("hostApi", -1) or -1) != hi:
+                    continue
+                name = str(d.get("name", "") or "").strip()
+                if not name:
+                    continue
+                if bool(d.get("isLoopbackDevice")):
+                    if name not in loops:
+                        loops.append(name)
+                elif int(d.get("maxInputChannels", 0) or 0) > 0:
+                    if name not in mics:
+                        mics.append(name)
     except Exception as exc:  # noqa: BLE001
         log.debug("枚举 WASAPI 音频设备失败: %s", exc)
-    finally:
-        try:
-            pa.terminate()
-        except Exception:
-            pass
     return loops, mics
 
 
@@ -289,8 +303,8 @@ def _open_stream_for(pa, pyaudio, kind: str, dev: dict):
 class _ReaderThread(threading.Thread):
     """只负责读取已打开的输入流 → 下混/重采样 → 写 48k 双声道 16bit WAV。
 
-    PyAudio 实例与流都在 AudioSession.start()（录制线程）里串行创建，避免多个 PyAudio
-    实例并发初始化/终止导致 PortAudio 崩溃；读线程只做阻塞 read 与纯计算。
+    v1.8.2：PyAudio 实例全进程共享；流在 AudioSession.start() 的全局锁内串行打开，读线程只做
+    阻塞 read 与纯计算，退出时在全局锁内 stop/close 自己的流，避免 PortAudio 并发崩溃。
     """
 
     def __init__(self, kind: str, stream, channels: int, rate: int, frames_per: int,
@@ -349,14 +363,20 @@ class _ReaderThread(threading.Thread):
                     wf.close()
                 except Exception:
                     pass
-            try:
-                self.stream.stop_stream()
-            except Exception:
-                pass
-            try:
-                self.stream.close()
-            except Exception:
-                pass
+            st = getattr(self, "stream", None)
+            if st is not None:
+                try:
+                    with _PA_LOCK:
+                        try:
+                            st.stop_stream()
+                        except Exception:
+                            pass
+                        try:
+                            st.close()
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
 
 
 # ---------------------------------------------------------------------
@@ -494,12 +514,10 @@ class AudioSession:
         os.makedirs(self.tmp_root, exist_ok=True)
         self.tmp_dir = tempfile.mkdtemp(prefix="rec_", dir=self.tmp_root)
         try:
-            import pyaudiowpatch as pyaudio
-            pa = pyaudio.PyAudio()
-            self._pa = pa
-            wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
+            pa, pyaudio = _get_shared_pa()
+            with _PA_LOCK:
+                wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
         except Exception as exc:  # noqa: BLE001
-            self._close_pa()
             raise RuntimeError(f"音频引擎初始化失败：{exc}") from exc
 
         specs = []
@@ -507,34 +525,35 @@ class AudioSession:
             specs.append(("system", self.system_device))
         if self.mic_enabled:
             specs.append(("mic", self.mic_device))
-        for kind, wanted in specs:
-            label = "系统声音" if kind == "system" else "麦克风"
-            try:
-                if kind == "system":
-                    dev, fallback, not_found = _resolve_loopback(pa, pyaudio, wasapi, wanted)
-                    if not_found and fallback and dev is not None:
-                        self._emit(f"未找到已选的系统声音设备「{wanted}」，已改用默认输出设备", False)
-                    if dev is None:
-                        raise RuntimeError("未找到可用的系统声音回环设备（请确认已连接并启用扬声器/耳机）")
-                else:
-                    dev, fallback, not_found = _resolve_mic(pa, pyaudio, wasapi, wanted)
-                    if not_found and fallback and dev is not None:
-                        self._emit(f"未找到已选的麦克风「{wanted}」，已改用默认麦克风", False)
-                    if dev is None:
-                        raise RuntimeError("未找到可用的麦克风设备（请确认已连接并启用麦克风）")
-                dev_name = str(dev.get("name", "") or "")
-                stream, ch, rate, frames_per = _open_stream_for(pa, pyaudio, kind, dev)
-            except Exception as exc:  # noqa: BLE001
-                self._emit(f"{label}采集不可用：{exc}", True)
-                continue
-            w = _ReaderThread(kind, stream, ch, rate, frames_per,
-                              os.path.join(self.tmp_dir, f"{kind}.wav"), dev_name,
-                              self.pause_evt, self.stop_evt)
-            w.error_callback = self._emit_error_later
-            self.workers.append(w)
-            self.devices.append(dev_name)
+        # v1.8.2：设备解析与流打开全部在全局锁内依次执行（多个选区一键录制时不会并发打开 WASAPI 流）
+        with _PA_LOCK:
+            for kind, wanted in specs:
+                label = "系统声音" if kind == "system" else "麦克风"
+                try:
+                    if kind == "system":
+                        dev, fallback, not_found = _resolve_loopback(pa, pyaudio, wasapi, wanted)
+                        if not_found and fallback and dev is not None:
+                            self._emit(f"未找到已选的系统声音设备「{wanted}」，已改用默认输出设备", False)
+                        if dev is None:
+                            raise RuntimeError("未找到可用的系统声音回环设备（请确认已连接并启用扬声器/耳机）")
+                    else:
+                        dev, fallback, not_found = _resolve_mic(pa, pyaudio, wasapi, wanted)
+                        if not_found and fallback and dev is not None:
+                            self._emit(f"未找到已选的麦克风「{wanted}」，已改用默认麦克风", False)
+                        if dev is None:
+                            raise RuntimeError("未找到可用的麦克风设备（请确认已连接并启用麦克风）")
+                    dev_name = str(dev.get("name", "") or "")
+                    stream, ch, rate, frames_per = _open_stream_for(pa, pyaudio, kind, dev)
+                except Exception as exc:  # noqa: BLE001
+                    self._emit(f"{label}采集不可用：{exc}", True)
+                    continue
+                w = _ReaderThread(kind, stream, ch, rate, frames_per,
+                                  os.path.join(self.tmp_dir, f"{kind}.wav"), dev_name,
+                                  self.pause_evt, self.stop_evt)
+                w.error_callback = self._emit_error_later
+                self.workers.append(w)
+                self.devices.append(dev_name)
         if not self.workers:
-            self._close_pa()
             return False
         return True
 
@@ -545,18 +564,26 @@ class AudioSession:
         self._begun = True
         started = 0
         for w in self.workers:
+            st = getattr(w, "stream", None)
+            if st is None:
+                continue
             try:
-                w.stream.start_stream()
+                with _PA_LOCK:
+                    st.start_stream()
                 w.start()
                 started += 1
             except Exception as exc:  # noqa: BLE001
                 self._emit(f"{w.label}启动采集失败：{exc}", True)
                 try:
-                    w.stream.stop_stream()
-                except Exception:
-                    pass
-                try:
-                    w.stream.close()
+                    with _PA_LOCK:
+                        try:
+                            st.stop_stream()
+                        except Exception:
+                            pass
+                        try:
+                            st.close()
+                        except Exception:
+                            pass
                 except Exception:
                     pass
                 try:
@@ -564,7 +591,6 @@ class AudioSession:
                 except Exception:
                     pass
         if started == 0:
-            self._close_pa()
             return False
         return True
 
@@ -590,13 +616,12 @@ class AudioSession:
                 pass
 
     def _close_pa(self) -> None:
-        pa = self._pa
+        """v1.8.2：PyAudio 实例全进程共享常驻，不再由单个会话 terminate（避免并发初始化/销毁崩溃）。
+
+        每个会话自己的 stream 在读线程退出时或 _close_unstarted_streams() 中关闭；PyAudio 实例在进程
+        退出时由操作系统回收，避免在还有录制线程运行时销毁全局 PortAudio 影响其他选区。
+        """
         self._pa = None
-        if pa is not None:
-            try:
-                pa.terminate()
-            except Exception:
-                pass
 
     def _close_unstarted_streams(self) -> None:
         """关闭还没启动读线程的流（例如准备好音频但录制立即被取消）。"""
@@ -607,11 +632,15 @@ class AudioSession:
             if st is None:
                 continue
             try:
-                st.stop_stream()
-            except Exception:
-                pass
-            try:
-                st.close()
+                with _PA_LOCK:
+                    try:
+                        st.stop_stream()
+                    except Exception:
+                        pass
+                    try:
+                        st.close()
+                    except Exception:
+                        pass
             except Exception:
                 pass
             try:
@@ -689,7 +718,7 @@ def fallback_audio_path(video_path: str) -> str:
     return p
 
 
-def mux_audio_to_video(video_path: str, wav_path: str, fmt: str) -> None:
+def _mux_audio_to_video_impl(video_path: str, wav_path: str, fmt: str) -> None:
     """把 WAV 音轨封装进 MP4(AAC)/WebM(Opus)：视频流直接复制（不重编码），成功后原子替换原视频。
 
     失败时抛出异常，原视频保持不动（临时文件会被清理）；由调用方决定保留单独 WAV。
@@ -764,3 +793,9 @@ def mux_audio_to_video(video_path: str, wav_path: str, fmt: str) -> None:
                 os.remove(tmp_out)
             except Exception:
                 pass
+
+
+def mux_audio_to_video(video_path: str, wav_path: str, fmt: str) -> None:
+    """音轨封装统一入口：多选区同时收尾时最多 2 路并行封装，其余排队，避免瞬时 CPU 峰值卡住界面。"""
+    with _MUX_SEM:
+        _mux_audio_to_video_impl(video_path, wav_path, fmt)

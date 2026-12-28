@@ -21,8 +21,9 @@ from . import win32util
 from .logging_setup import get_logger
 from .overlay import logical_geometry
 from .qt_widgets import SingleClickButton
-from .recorder import (FORMAT_EXT, RecorderThread, RecordSettings, default_output_dir,
-                       format_duration, make_output_path, settings_from_config)
+from .recorder import (ANIM_FORMATS, FORMAT_EXT, RecorderThread, RecordSettings,
+                       default_output_dir, format_duration, make_output_path,
+                       settings_from_config)
 
 log = get_logger("recorder_ui")
 
@@ -269,7 +270,8 @@ class RecorderController(QObject):
 
     # ---------- 控制 ----------
     def start(self, rect: Tuple[int, int, int, int], fmt: Optional[str] = None,
-              out_path: Optional[str] = None) -> bool:
+              out_path: Optional[str] = None, save_cfg: bool = True,
+              fps_cap: Optional[float] = None) -> bool:
         if self._active:
             self.notify.emit("已经在录制中：按 F9 停止，或点指示条上的「停止」", False)
             return False
@@ -283,6 +285,14 @@ class RecorderController(QObject):
 
         rc = self.cfg.get("record", {}) or {}
         s: RecordSettings = settings_from_config(self.cfg.data, rect)
+        # v1.8.2：一键多路录制时按并发路数主动限制各路起始帧率，避免同时起步抢满 CPU；
+        # 单路/两路手动录制不传 fps_cap，保持用户设置的原始帧率。
+        if fps_cap and float(fps_cap) > 0 and s.fmt not in ANIM_FORMATS:
+            old_fps = int(s.capture_fps)
+            capped = int(round(max(5.0, min(float(old_fps), float(fps_cap)))))
+            if capped < old_fps:
+                log.info("多路并发录制：帧率按当前并发路数限制 %d → %d fps", old_fps, capped)
+                s.fps = capped
         if fmt and fmt in FORMAT_EXT:
             s.fmt = fmt
         if out_path:
@@ -304,7 +314,8 @@ class RecorderController(QObject):
 
         self._last_rect = rect
         self.cfg.set("record.last_rect", list(rect))
-        self.cfg.save()
+        if save_cfg:
+            self.cfg.save()
 
         th = RecorderThread(s, self)
         th.countdown.connect(self._on_countdown)
@@ -466,11 +477,15 @@ class RecorderController(QObject):
         self._thread = None
         auto_stopped = bool(getattr(th, "auto_stopped", False)) if th is not None else False
         if th is not None:
+            # v1.8.2：不再在主线程 wait(1500)。done 信号发出后线程马上就结束，
+            # 用 finished→deleteLater 异步回收；否则多路同时自动收尾时会把界面卡住数秒。
             try:
-                th.wait(1500)
+                if th.isRunning():
+                    th.finished.connect(th.deleteLater)
+                else:
+                    th.deleteLater()
             except Exception:
                 pass
-            th.deleteLater()
         self.state_changed.emit(False)
         self._emit_phase()
         if ok:
@@ -504,15 +519,47 @@ class RecorderController(QObject):
                 self.notify.emit("已取消录制", False)
         self.finished.emit(bool(ok), msg)
 
-    def shutdown(self) -> None:
+    def request_stop(self) -> bool:
+        """v1.8.2：非阻塞地请求停止（只发停止事件与状态切换，供多路一起退出/停止时先统一通知）。"""
+        if not self._active or self._thread is None:
+            return False
+        if self.phase != "saving" and self._thread.isRunning():
+            try:
+                self.indicator.set_saving()
+                self._emit_phase()
+                self._thread.stop()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("请求停止录制失败: %s", exc)
+        return True
+
+    def thread_alive(self) -> bool:
+        th = self._thread
+        try:
+            return bool(th is not None and th.isRunning())
+        except Exception:
+            return False
+
+    def wait_stopped(self, timeout: float = 8.0) -> bool:
+        """等待后台录制线程收尾（带超时，超时后强制终止避免 Qt 退出崩溃）；返回是否正常结束。"""
+        th = self._thread
+        if th is None:
+            return True
+        try:
+            if th.isRunning() and not th.wait(int(max(0.0, float(timeout)) * 1000)):
+                th.terminate()
+                th.wait(1000)
+                return False
+            return True
+        except Exception:
+            return True
+
+    def shutdown(self, timeout: float = 8.0) -> None:
         """退出程序时确保录制线程收尾，避免留下半截文件或线程未结束导致崩溃。"""
         if self._active and self._thread is not None:
             try:
                 self._thread.stop()
                 # 动图（GIF/WebP）收尾要逐帧压成文件，给足 8 秒；仍超时则强制结束线程避免退出时崩溃
-                if not self._thread.wait(8000):
-                    self._thread.terminate()
-                    self._thread.wait(1000)
+                self.wait_stopped(timeout)
             except Exception:
                 pass
         try:

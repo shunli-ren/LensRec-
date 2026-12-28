@@ -535,6 +535,9 @@ class TranslationWorker(QThread):
         try:
             if backend == "printwindow" and target_hwnd:
                 frame = self._grabber.grab_window(target_hwnd, region)
+            elif isinstance(self._grabber, capture.MssGrabber):
+                # 共享截屏中心：翻译按 ~0.3s 节奏取帧，允许复用 0.75s 内的最新帧，避免空等
+                frame = self._grabber.grab(region, min_interval=0.3, max_age=0.75)
             else:
                 frame = self._grabber.grab(region)
         except Exception as exc:  # noqa: BLE001

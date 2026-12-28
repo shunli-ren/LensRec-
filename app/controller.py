@@ -108,6 +108,18 @@ class AppController(QObject):
         self.master_bar.sig_region_action.connect(self._master_region_action)
         self.master_bar.sig_position_changed.connect(self._on_master_moved)
 
+        # v1.8.2：一键全部录制改为 QTimer 错峰逐路启动（每 45ms 启动一个选区），
+        # 避免 12 路同时创建窗口/编码器/打开音频把主线程卡住 1 秒以上，启动期间界面保持可响应。
+        self._master_record_queue: List[Tuple[str, str]] = []   # 待启动 (sid, out_path)
+        self._master_record_fps_cap: float = 0.0
+        self._master_record_started: List[str] = []
+        self._master_record_failed: int = 0
+        self._master_record_out_dir: str = ""
+        self._master_record_timer = QTimer(self)
+        self._master_record_timer.setSingleShot(True)
+        self._master_record_timer.setInterval(45)
+        self._master_record_timer.timeout.connect(self._master_start_next_record)
+
         # ---- Tools3000 风格能力：录屏、剪贴板历史、工具箱 ----
         self.clip_store = ClipboardStore(
             max_items=int(cfg.get("toolbox.clipboard_max", 200) or 200))
@@ -707,6 +719,7 @@ class AppController(QObject):
         if bar is None:
             return
         states = []
+        queued_sids = {sid for sid, _p in getattr(self, "_master_record_queue", [])}
         for i, s in enumerate(self._region_sessions(), 1):
             try:
                 rec = s.recorder
@@ -721,6 +734,7 @@ class AppController(QObject):
                     "is_window": bool(s.is_window),
                     "running": bool(s.running),
                     "rec_active": active,
+                    "rec_queued": bool(s.sid in queued_sids),
                     "rec_phase": phase,
                     "rec_paused": paused,
                     "hidden": bool(s.region_hidden),
@@ -792,8 +806,50 @@ class AppController(QObject):
         self._refresh_master_bar()
         self._toast(f"已{'开始' if new_state else '暂停'} {len(regs)} 个选区的翻译（各自独立，互不影响）")
 
+    @staticmethod
+    def _master_fps_cap_for(n: int) -> float:
+        """一键开启 N 路录制时的起始帧率上限（0 表示不限制）。
+
+        12 路 30fps + 12 路 H.264 编码 + OCR 同时起步时，CPU 瞬时峰值会让整个软件卡死；
+        按并发路数给出合理上限，既保证每路画面更新流畅，又给界面/翻译留出 CPU 余量。
+        """
+        if n >= 10:
+            return 15.0
+        if n >= 7:
+            return 18.0
+        if n >= 5:
+            return 20.0
+        if n >= 3:
+            return 24.0
+        return 0.0
+
+    def _is_master_queued(self, sid: str) -> bool:
+        return any(q == sid for q, _p in self._master_record_queue)
+
+    def _cancel_master_record_queue(self, announce: bool = False) -> int:
+        """取消尚未启动的一键录制队列（不影响已经启动录制/保存中的选区）。"""
+        pending = len(self._master_record_queue)
+        try:
+            self._master_record_timer.stop()
+        except Exception:
+            pass
+        self._master_record_queue = []
+        self._master_record_fps_cap = 0.0
+        self._master_record_started = []
+        self._master_record_failed = 0
+        self._master_record_out_dir = ""
+        if pending and announce:
+            self._toast(f"已取消 {pending} 个尚未启动的选区录制")
+        self._refresh_master_bar()
+        return pending
+
     def _master_start_all_records(self, regs: List[RegionSession]) -> None:
-        """一键开始所有选区录制：只询问一次保存文件夹，每个选区分别生成独立文件。"""
+        """一键开始所有选区录制：只询问一次保存文件夹，每个选区独立文件，错峰逐路启动。
+
+        v1.8.2：不在 UI 线程一次性循环启动 12 路（旧实现阻塞 1.3s+ 且多线程并发初始化音频崩溃），
+        而是把待启动选区放入队列，首路立即启动、其余每 45ms 启动一路；启动期间悬浮框显示
+        「■ 取消 / 启动中…」，再次点「停止全部录制」会取消剩余队列并停止已启动的选区。
+        """
         from datetime import datetime
         rc = self.cfg.get("record", {}) or {}
         ask = bool(rc.get("ask_save_path", True))
@@ -828,11 +884,17 @@ class AppController(QObject):
         except Exception as exc:  # noqa: BLE001
             self._on_error(f"无法创建录像保存文件夹：{exc}")
             return
+        # 清掉可能残留的旧队列
+        try:
+            self._master_record_timer.stop()
+        except Exception:
+            pass
+        self._master_record_queue = []
+        self._master_record_started = []
+        self._master_record_failed = 0
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        started = 0
-        failed = 0
         for i, s in enumerate(regs, 1):
-            if s.closed or not s.has_region or s.recorder.is_active:
+            if s.closed or not s.has_region or not s.rect or s.recorder.is_active:
                 continue
             base = f"rec_{stamp}_r{i}"
             path = os.path.join(out_dir, base + ext)
@@ -840,14 +902,52 @@ class AppController(QObject):
             while os.path.exists(path):
                 path = os.path.join(out_dir, f"{base}_{k}{ext}")
                 k += 1
+            self._master_record_queue.append((s.sid, path))
+        if not self._master_record_queue:
+            self._toast("当前没有可录制的选区（可能都在录制或保存中）")
+            return
+        self._master_record_fps_cap = self._master_fps_cap_for(len(self._master_record_queue))
+        self._master_record_out_dir = out_dir
+        log.info("一键录制：共 %d 个选区，错峰逐路启动，起始帧率上限=%s fps",
+                 len(self._master_record_queue), self._master_record_fps_cap or "不限制")
+        # 立刻启动第一路（让悬浮框马上进入「停止全部录制」状态），其余由定时器继续
+        self._master_start_next_record()
+
+    def _master_start_next_record(self) -> None:
+        """定时器回调：从队列取一个选区启动录制，每 tick 只启动一路，保持界面流畅。"""
+        while self._master_record_queue:
+            sid, path = self._master_record_queue.pop(0)
+            s = self._session_by_id(sid)
+            if s is None or s.closed or not s.has_region or not s.rect or s.recorder.is_active:
+                continue
+            ok = False
             try:
-                if s.recorder.start(tuple(s.rect), out_path=path):
-                    started += 1
-                else:
-                    failed += 1
+                ok = s.recorder.start(tuple(s.rect), out_path=path, save_cfg=False,
+                                      fps_cap=(self._master_record_fps_cap or None))
             except Exception as exc:  # noqa: BLE001
-                failed += 1
                 log.warning("%s 一键录制启动失败: %s", self._session_label(s), exc)
+            if ok:
+                self._master_record_started.append(sid)
+            else:
+                self._master_record_failed += 1
+            break  # 每 tick 只启动一路（失败也留到下一 tick，避免单帧里连续失败阻塞 UI）
+        self._refresh_master_bar()
+        if self._master_record_queue:
+            if not self._quitting:
+                self._master_record_timer.start()
+            return
+        # 队列全部处理完：汇总结果并只保存一次配置
+        started = len(self._master_record_started)
+        failed = int(self._master_record_failed)
+        out_dir = self._master_record_out_dir
+        self._master_record_started = []
+        self._master_record_failed = 0
+        self._master_record_fps_cap = 0.0
+        self._master_record_out_dir = ""
+        try:
+            self.cfg.save()
+        except Exception:
+            pass
         self._refresh_master_bar()
         if started:
             extra = f"，{failed} 个启动失败" if failed else ""
@@ -860,11 +960,16 @@ class AppController(QObject):
         if not regs:
             self._toast("当前没有选区：按 Ctrl+Shift+R 框选，或在设置 → 多区域一键开启")
             return
+        queued = bool(self._master_record_queue)
         active = [s for s in regs if s.recorder.is_active]
-        if active:
+        if queued or active:
+            if queued:
+                self._cancel_master_record_queue(announce=False)
             stopped = 0
+            saving = 0
             for s in active:
                 if s.recorder.phase == "saving":
+                    saving += 1
                     continue
                 try:
                     s.recorder.stop()
@@ -874,6 +979,8 @@ class AppController(QObject):
             self._refresh_master_bar()
             if stopped:
                 self._toast(f"正在分别停止并保存 {stopped} 个选区的录制（互不影响）")
+            elif queued:
+                self._toast("已取消全部录制启动")
             else:
                 self._toast("选区的录制正在保存中，请稍候…")
             return
@@ -989,6 +1096,21 @@ class AppController(QObject):
                 self._activate_session(s.sid)
                 s.toggle_running()
             elif action == "record":
+                # v1.8.2：排队待启动的选区点「■ 取消」只移除本选区队列项，其他选区继续启动
+                if self._is_master_queued(s.sid):
+                    self._master_record_queue = [(q, p) for (q, p) in self._master_record_queue if q != s.sid]
+                    if not self._master_record_queue:
+                        try:
+                            self._master_record_timer.stop()
+                        except Exception:
+                            pass
+                        self._master_record_started = []
+                        self._master_record_failed = 0
+                        self._master_record_fps_cap = 0.0
+                        self._master_record_out_dir = ""
+                    self._refresh_master_bar()
+                    self._toast(f"已取消{self._session_label(s)}的录制启动（其他选区不受影响）")
+                    return
                 self._activate_session(s.sid)
                 self._toggle_record_for(s)
             elif action == "record_pause":
@@ -2121,6 +2243,8 @@ class AppController(QObject):
         if not regs:
             self._toast("当前没有打开的选区")
             return
+        if self._master_record_queue:
+            self._cancel_master_record_queue(announce=False)
         for s in regs:
             self.close_session(s.sid)
         self._toast("已关闭全部选区；程序仍在托盘运行")
@@ -2130,6 +2254,16 @@ class AppController(QObject):
             return
         self._quitting = True
         log.info("退出程序")
+        # v1.8.2：退出时先取消尚未启动的一键录制队列（已启动的录制下面会统一收尾保存）
+        try:
+            self._master_record_timer.stop()
+        except Exception:
+            pass
+        self._master_record_queue = []
+        self._master_record_started = []
+        self._master_record_failed = 0
+        self._master_record_fps_cap = 0.0
+        self._master_record_out_dir = ""
         try:
             if self._adjuster is not None:
                 self._adjuster.abort()
@@ -2159,7 +2293,9 @@ class AppController(QObject):
             except Exception:
                 pass
             try:
-                s.recorder.shutdown()   # 正在录制时先收尾保存，避免留下半截文件
+                # v1.8.2：先对所有正在录制的选区非阻塞地发停止请求（并行收尾），
+                # 再在下面的轮询里等所有线程结束；旧实现逐个阻塞 wait(8000)，12 路会卡死退出流程。
+                s.recorder.request_stop()
             except Exception:
                 pass
             try:
@@ -2201,19 +2337,36 @@ class AppController(QObject):
                         return False
                 except Exception:
                     pass
+                try:
+                    if s.recorder.thread_alive():
+                        return False
+                except Exception:
+                    pass
             return True
 
         if _workers_done():
             QApplication.quit()
             return
-        # 工作线程可能正在等待网络请求（最长 timeout 秒）：轮询等待它们自己结束再退出
+        # 工作线程可能正在等待网络请求，录制线程可能正在保存/封装（多路并行收尾）：
+        # 轮询等待它们自己结束再退出；超时后只对仍未结束的线程做强制兜底。
         self._quit_poll_at = time.perf_counter()
         timer = QTimer(self)
         self._quit_poll_timer = timer
         timer.setInterval(60)
 
         def _poll() -> None:
-            if _workers_done() or (time.perf_counter() - self._quit_poll_at) > 4.5:
+            elapsed = time.perf_counter() - self._quit_poll_at
+            if _workers_done():
+                timer.stop()
+                QApplication.quit()
+                return
+            if elapsed > 10.0:
+                for s in all_sessions:
+                    try:
+                        if s.recorder.thread_alive():
+                            s.recorder.wait_stopped(0.3)
+                    except Exception:
+                        pass
                 timer.stop()
                 QApplication.quit()
 

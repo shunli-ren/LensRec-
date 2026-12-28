@@ -310,11 +310,12 @@ class MasterControlBar(QWidget):
         n = len(states)
         any_running = any(bool(st.get("running")) for st in states)
         active_recs = [st for st in states if bool(st.get("rec_active"))]
+        queued_recs = [st for st in states if bool(st.get("rec_queued")) and not bool(st.get("rec_active"))]
         pausable = [st for st in active_recs if st.get("rec_phase") in ("recording", "paused")]
         any_visible = any(not bool(st.get("hidden")) for st in states)
         collapse_states = [st for st in states if not bool(st.get("is_window"))]
         any_expanded = any(not bool(st.get("collapsed")) for st in collapse_states)
-        self._any_recording = bool(active_recs)
+        self._any_recording = bool(active_recs) or bool(queued_recs)
 
         # ---- 全局按钮 ----
         self.btn_all_translate.setEnabled(n > 0)
@@ -327,11 +328,17 @@ class MasterControlBar(QWidget):
 
         self.btn_all_record.setEnabled(n > 0)
         if n:
-            self.btn_all_record.setText("停止全部录制" if active_recs else "开始全部录制")
-            self.btn_all_record.setStyleSheet(_REC_STOP if active_recs else _REC)
+            busy_rec = bool(active_recs) or bool(queued_recs)
+            self.btn_all_record.setText("停止全部录制" if busy_rec else "开始全部录制")
+            self.btn_all_record.setStyleSheet(_REC_STOP if busy_rec else _REC)
+            self.btn_all_record.setToolTip(
+                "点击立即取消尚未启动的队列，并停止/保存已开始录制的选区（互不影响）" if queued_recs
+                else ("一键停止并分别保存所有选区录制（互不影响）" if active_recs
+                      else "一键错峰启动所有选区录制，每个选区独立文件保存（互不影响）"))
         else:
             self.btn_all_record.setText("开始全部录制")
             self.btn_all_record.setStyleSheet(_REC)
+            self.btn_all_record.setToolTip("一键开始 / 停止所有选区录制（停止时各选区分别保存，互不影响）")
 
         self.btn_all_pause.setEnabled(bool(pausable))
         if pausable:
@@ -387,8 +394,14 @@ class MasterControlBar(QWidget):
             r["translate"].setEnabled(True)
 
             phase = str(st.get("rec_phase") or "idle") if st.get("rec_active") else "idle"
+            queued = bool(st.get("rec_queued")) and phase == "idle"
             bt = r["record"]
-            if phase == "idle":
+            if queued:
+                bt.setText("■ 取消")
+                bt.setStyleSheet(_REC_STOP)
+                bt.setEnabled(True)
+                bt.setToolTip("只取消本选区排队启动录制（其他选区不受影响）")
+            elif phase == "idle":
                 bt.setText("● 录制")
                 bt.setStyleSheet(_REC)
                 bt.setEnabled(True)

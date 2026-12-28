@@ -21,34 +21,204 @@ Rect = Tuple[int, int, int, int]  # left, top, width, height (物理像素)
 
 
 # ---------------------------------------------------------------------
-# mss
+# mss / 全进程共享截屏中心（v1.8.2）
 # ---------------------------------------------------------------------
-class MssGrabber:
-    """mss 只能在创建它的线程里使用，因此每个工作线程各建一个实例。"""
+class _ScreenCaptureHub:
+    """全进程共享的屏幕抓取中心（v1.8.2）。
+
+    背景：多个选区同时录制/翻译时，每个线程各自调用 mss（GDI BitBlt）会互相争抢
+    桌面锁，实测 12 路录制时单次抓屏从 ~3ms 飙到 200~500ms，界面明显卡顿、成片掉帧。
+    这里改成：全进程只有一个后台线程、只创建一个 mss 实例；它按所有活跃「租约」
+    （选区矩形 + 期望帧间隔）的并集一次抓下整块区域缓存；各调用方从共享帧裁剪拷贝。
+    这样 N 个选区每帧只做一次抓屏，多开时的抓屏耗时、GDI 争用和 GIL 占用大幅下降。
+    """
 
     def __init__(self) -> None:
-        import mss  # 延迟导入，避免影响启动速度
-        self._sct = mss.mss()
+        self._cond = threading.Condition()
+        # lid -> (rect, interval, expire_ts)
+        self._leases: dict[int, Tuple[Rect, float, float]] = {}
+        # lid -> 该租约最近一次拿到的帧时间戳（fresh=True 时保证每帧不重复）
+        self._last_ts: dict[int, float] = {}
+        self._next_lid = 1
+        self._frame: Optional[np.ndarray] = None
+        self._origin: Tuple[int, int] = (0, 0)
+        self._frame_ts = 0.0
+        self._thread: Optional[threading.Thread] = None
+        self._urgent = False
+        self._closing = False
 
-    def grab(self, rect: Rect) -> Optional[np.ndarray]:
+    # ---- 租约管理 ----
+    def new_lease(self) -> int:
+        with self._cond:
+            lid = self._next_lid
+            self._next_lid += 1
+            return lid
+
+    def release(self, lid: int) -> None:
+        with self._cond:
+            self._leases.pop(lid, None)
+            self._last_ts.pop(lid, None)
+            self._cond.notify_all()
+
+    def _ensure_thread_locked(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._run, name="ScreenCaptureHub", daemon=True)
+            self._thread.start()
+
+    def _crop_locked(self, rect: Rect) -> Optional[np.ndarray]:
+        frame = self._frame
+        if frame is None:
+            return None
         left, top, width, height = rect
+        fx, fy = self._origin
+        x0 = left - fx
+        y0 = top - fy
+        fh, fw = frame.shape[:2]
+        if x0 < 0 or y0 < 0 or x0 + width > fw or y0 + height > fh:
+            return None
+        # 必须拷贝：调用方（录制合成）会在帧上画鼠标/点击波纹，不能改动共享帧
+        return frame[y0:y0 + height, x0:x0 + width].copy()
+
+    @staticmethod
+    def _union(rects) -> Tuple[int, int, int, int]:  # noqa: ANN001
+        left = min(r[0] for r in rects)
+        top = min(r[1] for r in rects)
+        right = max(r[0] + r[2] for r in rects)
+        bottom = max(r[1] + r[3] for r in rects)
+        return (left, top, right - left, bottom - top)
+
+    # ---- 调用方接口 ----
+    def grab(self, lid: int, rect: Rect, interval: float = 0.05,
+             fresh: bool = False, max_age: Optional[float] = None) -> Optional[np.ndarray]:
+        """取一帧 rect 区域（BGR 独立拷贝）。失败返回 None。
+
+        interval: 期望的刷新间隔（秒）。共享中心会按最活跃租约的最小间隔持续抓帧；
+                  录制传 1/target_fps，翻译/单次截图可传 0.3~0.05。
+        fresh:    True 表示要求返回「本租约没拿过的新帧」（录制用，避免重复帧）；
+                  False 表示缓存帧不超过 max_age 即可复用（翻译/截图用）。
+        """
+        try:
+            left, top, width, height = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+        except Exception:  # noqa: BLE001
+            return None
         if width <= 0 or height <= 0:
             return None
+        rect4: Rect = (left, top, width, height)
+        interval = max(0.015, min(2.0, float(interval or 0.05)))
+        if max_age is None:
+            max_age = max(0.05, interval * 1.6)
+        deadline = time.perf_counter() + max(0.5, interval * 3.0)
+        with self._cond:
+            self._ensure_thread_locked()
+            now = time.perf_counter()
+            old = self._leases.get(lid)
+            self._leases[lid] = (rect4, interval, now + max(0.9, interval * 3.5))
+            if old is None or old[0] != rect4 or abs(old[1] - interval) > 1e-3:
+                self._urgent = True
+            last = self._last_ts.get(lid, 0.0)
+            self._cond.notify_all()
+            while True:
+                now = time.perf_counter()
+                if self._frame is not None and (now - self._frame_ts) <= max_age:
+                    if (not fresh) or self._frame_ts > last + 1e-6:
+                        crop = self._crop_locked(rect4)
+                        if crop is not None:
+                            self._last_ts[lid] = self._frame_ts
+                            return crop
+                remain = deadline - now
+                if remain <= 0:
+                    return None
+                self._cond.wait(min(remain, 0.2))
+
+    # ---- 后台抓帧线程 ----
+    def _run(self) -> None:
         try:
-            shot = self._sct.grab({"left": left, "top": top,
-                                   "width": width, "height": height})
-            # mss 的 ScreenShot.bgra 是 4 通道字节串，reshape 后取前 3 通道即 BGR
-            arr = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(shot.height, shot.width, 4)
-            return arr[:, :, :3].copy()
+            import mss
+            sct = mss.mss()
         except Exception as exc:  # noqa: BLE001
-            log.warning("mss 截图失败: %s", exc)
-            return None
+            log.warning("共享截屏中心初始化 mss 失败: %s", exc)
+            sct = None
+        next_t = 0.0
+        last_err = ""
+        while True:
+            with self._cond:
+                if self._closing:
+                    break
+                now = time.perf_counter()
+                # 清理过期租约（暂停/停止后的选区不再占用抓屏资源）
+                expired = [lid for lid, (_r, _iv, exp) in self._leases.items() if exp <= now]
+                for lid in expired:
+                    self._leases.pop(lid, None)
+                    self._last_ts.pop(lid, None)
+                if not self._leases:
+                    self._cond.wait(0.5)
+                    continue
+                if self._urgent:
+                    self._urgent = False
+                    next_t = 0.0
+                interval = max(0.015, min(iv for (_r, iv, _exp) in self._leases.values()))
+                if next_t > now:
+                    self._cond.wait(min(next_t - now, 0.2))
+                    continue
+                union = self._union([r for (r, _iv, _exp) in self._leases.values()])
+            arr = None
+            if sct is not None:
+                ux, uy, uw, uh = union
+                try:
+                    shot = sct.grab({"left": ux, "top": uy, "width": uw, "height": uh})
+                    # mss 的 ScreenShot.bgra 是 4 通道字节串，reshape 后取前 3 通道即 BGR
+                    arr = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(
+                        shot.height, shot.width, 4)[:, :, :3].copy()
+                except Exception as exc:  # noqa: BLE001
+                    msg = str(exc)
+                    if msg != last_err:
+                        log.warning("共享截屏中心抓屏失败: %s", exc)
+                        last_err = msg
+                    try:
+                        sct.close()
+                    except Exception:
+                        pass
+                    try:
+                        import mss
+                        sct = mss.mss()
+                    except Exception:  # noqa: BLE001
+                        sct = None
+            finished = time.perf_counter()
+            with self._cond:
+                if arr is not None:
+                    self._frame = arr
+                    self._origin = (union[0], union[1])
+                    self._frame_ts = finished
+                    last_err = ""
+                    self._cond.notify_all()
+            next_t = next_t + interval if next_t > 0 else finished + interval
+            if next_t < finished - interval:
+                next_t = finished + interval
+        try:
+            if sct is not None:
+                sct.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_HUB = _ScreenCaptureHub()
+
+
+class MssGrabber:
+    """mss 截屏统一入口（v1.8.2 起由全进程共享的 _ScreenCaptureHub 实际抓屏）。
+
+    保留原有构造/ grab(rect) / close() 用法；多个选区、录制、翻译、截图共用同一份抓屏。
+    """
+
+    def __init__(self) -> None:
+        self._lease = _HUB.new_lease()
+
+    def grab(self, rect: Rect, min_interval: float = 0.05, fresh: bool = False,
+             max_age: Optional[float] = None) -> Optional[np.ndarray]:
+        return _HUB.grab(self._lease, rect, interval=min_interval, fresh=fresh, max_age=max_age)
 
     def close(self) -> None:
-        try:
-            self._sct.close()
-        except Exception:
-            pass
+        _HUB.release(self._lease)
 
 
 # ---------------------------------------------------------------------
@@ -167,10 +337,14 @@ def resolve_backend(configured: str, target_mode: str) -> str:
 
 
 def grab_once(rect: Rect, backend: str = "mss", hwnd: int = 0) -> Optional[np.ndarray]:
-    """一次性截图（框选预览、测试用）。"""
+    """一次性截图（框选预览、截图保存、测试用）。"""
     if backend == "printwindow" and hwnd:
         return PrintWindowGrabber().grab_window(hwnd, rect)
-    return MssGrabber().grab(rect)
+    grabber = MssGrabber()
+    try:
+        return grabber.grab(rect, min_interval=0.05, max_age=0.08)
+    finally:
+        grabber.close()
 
 
 # ---------------------------------------------------------------------

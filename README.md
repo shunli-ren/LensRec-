@@ -2,6 +2,13 @@
 
 一个跑在 Windows 上的透明置顶悬浮窗：盖在任意软件窗口上，自动截屏 → OCR 识别文字 → 机器翻译 → 把译文按原位置叠回去。默认**鼠标穿透**，点击、滚动、键盘都直接作用于底层软件；需要操作悬浮窗时按 `Alt+Q` 切到交互模式。
 
+> **v1.8.2（修复「一键开启录制卡死/闪退」+ 共享截屏中心 + 一键控制全按键交互优化 + 音画尾差修复）**
+> 1) **闪退根因**：同时打开 12 个选区并全部翻译，点「开始全部录制」时崩溃（退出码 -1073741819 / 0xC0000005）。复现确认两处叠加：① 12 个录制线程同时初始化 `PyAudio`（`pyaudiowpatch` WASAPI 分支非线程安全），在 `PyAudio.__init__` 内访问冲突直接闪退；② UI 线程在同一帧里同步循环启动 12 路录制（12 次抓屏/编码/音频初始化，阻塞 1.3 秒以上），界面卡死。
+> 2) **修复**：`audio_capture.py` 改为全进程共享 PyAudio + 全局锁串行打开音频流，退出时不销毁共享实例；一键录制改为**错峰队列**（首路立即启动，其余每 45ms 启动一路），排队中的选区在悬浮框行内显示「■ 取消」可单独取消，再次点「停止全部录制」会立即取消剩余队列并停止已启动项；按并发路数给起始帧率上限（≥10 路 15fps、≥7 路 18fps、≥5 路 20fps、≥3 路 24fps）与编码线程预算；退出程序改为并行 `request_stop` + 轮询收尾（10 秒兜底），不再逐路阻塞等待。
+> 3) **共享截屏中心（性能关键）**：`app/capture.py` 新增全进程共享的 `_ScreenCaptureHub`——单后台线程持唯一 mss 实例，按所有活跃选区（录制/翻译/截图）的并集一次抓屏、缓存后裁剪拷贝给各调用方，解决多线程 GDI 抢屏。实测 12 选区 + 全部翻译 + 一键录制：修复前抓帧 200~500ms/帧、界面最大卡顿 1.25s、成片 3.4fps、音画尾差 0.4s；修复后 12 路全部 H.264+AAC、成片约 14fps、0 丢帧、12 个文件音画时长差 0.01~0.07s、界面最大延迟 265ms（5 秒剖析窗口），运行中直接退出并行收尾 1.7 秒；3 选区同时录制约 21fps。
+> 4) **音画尾差修复**：录制收尾时用最后一帧保持到停止时刻（必要时补 1~2 帧），避免共享抓帧节奏导致视频流比音频短；自适应降帧只统计合成/提交耗时，不再把等待共享帧的正常节奏误判为卡顿。
+> 5) **按键交互回归**：逐项检查一键控制与多选区按键，新增 `tools/test_v182_interactions.py`（35 项 PASS），覆盖排队态单独取消、排队中停止全部/关闭选区、开始→停止→再开始快速连点、混合状态暂停/继续录屏、混合状态开始/暂停全部翻译、隐藏状态下停止录制与切换翻译、全部截图不中断录制、全部收起/展开混合态、悬浮框折叠/展开等；`tools/test_master_bar.py` 40 项 PASS、`tools/gui_smoke.py` 107 PASS / 0 FAIL、`tools/test_tools3000.py --only recorder` PASS。版本号升至 **v1.8.2**。
+>
 > **v1.8.1（悬浮框一键控制：统一批量控制所有选区 + 单个选区独立操作 + 设置里显示/隐藏悬浮框）**
 > 1) **独立悬浮框 `MasterControlBar`**：默认显示在主屏左上角 (12, 12)，深色半透明圆角小面板、无边框、始终置顶、不抢焦点，支持按住空白处拖动并记住位置（`display.master_pos`），自身可点「收起 ▸ / 展开 ▾」折成 214×38 小条（录制中折叠条显示红色「● 展开 ▸」）；悬浮框本身通过 `WDA_EXCLUDEFROMCAPTURE` 从截图/录屏中排除，不会被录进视频，也不影响底层软件点击（不拖拽时鼠标可穿过/不激活）。面板宽度固定 560，翻译/录制/截图/隐藏/收起等按钮均为防双击开关，悬浮框随选区数量自动增减行，最多显示 6 行，超过 6 个选区时内部滚动。效果见下方截图：
 >
@@ -343,7 +350,9 @@ Tools3000 是 C++20 + Rust 的 28 工具全家桶（NTFS 搜索、QuickLook、�
 | 不卡 UI | `TranslationWorker(QThread)` 独占截图/OCR/网络请求，只通过信号回传块列表 |
 | 译文排版 | 按 OCR 框宽高做「字号从大到小试排 + 中英混排断行」，中文字符按字断、英文按词断，超长词硬切，实在放不下按行省略 |
 | 缓存 | `sha1(src|tgt|text)` 做 key，跨引擎共享，内存 + JSON 落盘 |
-| 录屏（自研进程内引擎，v1.8.0） | `RecorderThread(QThread)`：mss 按帧抓取选区 → `_FrameComposer` 用 OpenCV/numpy 实时做指数平滑自动缩放、点击波纹、指针绘制、时间/文字水印（v1.8.0 改为缓存 RGBA 贴片右下角局部 alpha 混合，支持小选区自动缩字号）→ v1.8.0 视频走 `_AsyncVideoWriter` 有界队列（2 帧）+ 专用编码线程，队列满丢最旧帧保留最新画面、不阻塞抓帧，编码线程内 `_VideoEncoder`（PyAV：MP4=`libx264` ultrafast+zerolatency，WebM=`libvpx` realtime，每帧写入真实墙钟时间的 PTS 刻度，掉帧不压缩时长；多路并发自动分配 2~4 编码线程；按 `max_output_width` 用 `INTER_AREA` 缩放并保证偶数尺寸）或 `_AnimEncoder`（Pillow 累积帧，GIF 写入即转 P 调色板、WebP 保存 RGB，结束时 `save_all` 写出，最高 15fps、缓存上限 900MB 自动收尾）→ 直接写文件；按真实有效时长（不含暂停）计时/判断最长时长，并综合抓帧耗时、编码耗时、队列丢帧自适应降帧（最低 5fps）；不启动任何外部进程；完成后可按配置复制路径/定位文件（`RecorderController._on_done`） |
+| 录屏（自研进程内引擎，v1.8.0 / v1.8.2） | `RecorderThread(QThread)`：通过共享截屏中心（v1.8.2 `_ScreenCaptureHub`）按帧取选区 → `_FrameComposer` 用 OpenCV/numpy 实时做指数平滑自动缩放、点击波纹、指针绘制、时间/文字水印（缓存 RGBA 贴片右下角局部 alpha 混合）→ `_AsyncVideoWriter` 有界队列（2 帧）+ 专用编码线程，队列满丢最旧帧保留最新画面、不阻塞抓帧，编码线程内 `_VideoEncoder`（PyAV：MP4=`libx264` ultrafast+zerolatency，WebM=`libvpx` realtime，每帧写入真实墙钟时间的 PTS 刻度，掉帧不压缩时长；**v1.8.2 多路并发按编码器数量限制总线程预算（≥5 路 1 线程/路、≥3 路 2 线程/路，其余 2~4 线程）**；按 `max_output_width` 用 `INTER_AREA` 缩放并保证偶数尺寸）或 `_AnimEncoder`（Pillow 累积帧，GIF 写入即转 P 调色板、WebP 保存 RGB，结束时 `save_all` 写出，最高 15fps、缓存上限 900MB 自动收尾）→ 直接写文件；按真实有效时长（不含暂停）计时/判断最长时长，自适应降帧只统计合成/提交耗时（v1.8.2，不再把等待共享帧误判为卡顿）；收尾用最后一帧补齐到停止时刻避免音画尾差（v1.8.2）；不启动任何外部进程；完成后可按配置复制路径/定位文件（`RecorderController._on_done`，v1.8.2 改为非阻塞） |
+| 共享截屏中心（v1.8.2） | `app/capture.py` 的 `_ScreenCaptureHub` + `MssGrabber` 委托：全进程单后台线程、唯一 mss 实例；各录制/翻译/截图线程作为「租约」（选区矩形 + 期望帧间隔）接入，中心按所有活跃租约的并集一次抓屏并缓存，各调用方拿到独立裁剪拷贝（避免录制合成修改共享帧）。`fresh=True` 给录制保证不拿重复帧，翻译/截图允许复用 `max_age` 内缓存；租约过期自动清理、无活跃选区时零抓屏；跨屏负坐标区域不可见时返回 None 并在下次自动恢复。12 路并发抓帧从 ~200ms/帧降到仅等待共享帧节奏（40ms 含等新帧）、界面最大卡顿 1.25s → 265ms |
+| 一键录制错峰队列（v1.8.2） | `AppController._master_start_all_records / _master_start_next_record / _master_record_timer(45ms)`：一键开始全部录制只询问一次目录并生成 `rec_<时间>_r<序号>` 队列，首路立即启动、其余每 tick 启动一路；按 `_master_fps_cap_for(n)` 限制起始帧率（≥10 路 15fps、≥7 路 18fps、≥5 路 20fps、≥3 路 24fps、1~2 路不限），通过 `RecorderController.start(fps_cap=...)` 生效；排队态进入悬浮框状态 `rec_queued`（行内「■ 取消」只移除本项）；再次点全局录制按钮会取消剩余队列并停止已启动项；退出程序时 `quit()` 先 `request_stop` 并行通知所有录制线程，再按 60ms 轮询等待结束（10 秒兜底）；音频采集侧全进程共享一个 `PyAudio` 实例并用 `_PA_LOCK` 串行打开流/创建实例，避免多线程并发初始化崩溃 |
 | 录屏新增能力（v1.7.0） | `output_size()` / `anim_output_size()` 统一算缩放尺寸；`RecordSettings.max_output_width / max_duration_s / watermark_time / watermark_text / copy_path_after_save / reveal_after_save` 由 `settings_from_config` 读取；`RecorderThread.auto_stopped` 标记自动收尾；`RecorderController._on_done` 处理剪贴板 `QGuiApplication.clipboard().setText` 与 `explorer.exe /select,` 定位；旧 `record.ffmpeg_threads` 在配置加载和设置收集时自动清理 |
 | 录屏音频与同步（v1.7.1 / v1.7.2） | `audio_capture.AudioSession`：先由录制线程用**单个** PyAudioWPatch 实例串行打开已启用的 WASAPI 回环/麦克风输入流（`start=False`，不立即采集；避免多实例并发初始化/终止 PortAudio 崩溃）；抓完第一帧建立统一 t0 时 `begin_capture()` 同时 `start_stream()` 并启动各 `_ReaderThread` 阻塞读 16bit PCM；`downmix_to_stereo`（1/2/3/4/6/7.1 声道下混，LFE 跳过、中置/环绕 0.707 混入左右）+ `resample_audio`（线性插值到 48k）→ 临时 WAV；画面结束时先 `stop_now()` 停读线程，关闭编码器后再 `stop_and_mix(target_duration=有效录制时长)`：释放 PortAudio、单路改名/双路 `_mix_wavs` 相加限幅、`_fit_wav_duration` 精确裁剪/补静音到与视频同长；随后 `mux_audio_to_video`：`av.open` 打开无声视频与 WAV，`add_stream_from_template` 复制视频包（不重编码，保留变帧率 PTS），`aac`(MP4 128k)/`libopus`(WebM 96k) 编码音频并 mux，写同目录 `.muxing.<fmt>` 临时文件后 `os.replace` 原子替换；失败保留原视频并把混合 WAV 复制为同名 `.wav`；读线程通过 `RecorderThread.notify` → `RecorderController._on_thread_notify` 在托盘提示错误（设备缺失/回退/封装失败等）；`pause_evt` 与视频暂停共用；`config.record` 含 `audio_system=True / audio_mic=False / audio_system_device / audio_mic_device`；设置面板含音频控件与设备刷新 |
 | 选区控制条 | `RegionControlBar` 独立置顶小工具窗，贴选区下边框外围、**宽度始终不超过选区左右边框**（按钮按可用宽度自动换行）、支持「收起 ▾/展开 ▸」折叠；翻译组/录屏组/截图/调整选区按钮始终可点且从截图中排除 |
@@ -359,7 +368,7 @@ Tools3000 是 C++20 + Rust 的 28 工具全家桶（NTFS 搜索、QuickLook、�
 | 交互逻辑审查修复（v1.6.3） | 悬浮窗工具栏「隐藏译文 / 显示译文」随状态切换（`OverlayWindow._sync_toolbar_state`）；`RegionSession._on_worker_blocks` / `_on_worker_stats` 仅在会话运行且未关闭时接收译文，暂停后迟到旧帧被丢弃；`RegionControlBar.set_record_state` 折叠重摆位前检查 `isVisible()`，`RegionSession._on_record_changed` 忽略已关闭会话；`ToolboxDialog._swap_langs` 修正 auto 互换并所有打开时 `sync_from_config()`；`SettingsDialog.showEvent/closeEvent` 恢复日志订阅，离线包下载期间禁用全部下载按钮、`_OfflineThread._cancel` 构造即创建；`open_multiple_regions` 检测任一选区录制中时不自动重排；`SnapshotPreviewDialog._save_as` 补扩展名与成功/失败反馈 |
 | 退出键联动与「文件」按钮（v1.6.2） | `RegionSession.set_border_visible` / `restore_chrome` / `sync_chrome` 统一按 `border_visible` 决定 `exit_btn.place(rect)` 还是 `hide()`：隐藏边框时右上角 ✕ 同时隐藏、显示边框时恢复，只影响当前选区；`RegionControlBar.btn_files`（信号 `sig_open_dir`）→ `RegionSession._bar_open_dir` → `RecorderController.open_output_dir()`，调用 `os.startfile(output_dir())` 在资源管理器直接打开录制/截图保存目录（不存在会自动 `makedirs`，提示文案随当前目录更新） |
 | 多开性能（v1.6.0） | 进程内 OCR 引擎池：按「引擎名 + OCR 配置签名」复用，最多 2 份引擎实例并行（`Semaphore(2)` + 空闲队列），其余选区排队等待，避免 6 个选区各建一份 RapidOCR 抢 CPU/内存；翻译缓存 `TranslationCache` 按文件路径在进程内共享同一份内存数据，`save()` 在文件 IO 锁内取最新快照原子写入，`clear()` 对全部选区同时生效 |
-| 悬浮框一键控制（v1.8.1） | `app/master_bar.py` 的 `MasterControlBar`：独立置顶透明圆角面板，`WA_ShowWithoutActivating` + `WDA_EXCLUDEFROMCAPTURE`，可拖动（`display.master_pos`）与自身折叠；全局 6 个一键按钮 + 逐选区行动态生成（最多 6 行，超出滚动）。`AppController` 中 `_master_toggle_translate_all / _master_toggle_record_all / _master_start_all_records / _master_toggle_record_pause_all / _master_screenshot_all / _master_toggle_hide_all / _master_toggle_collapse_all / _master_region_action` 编排动作；选区「隐藏选区」由 `RegionSession.set_region_hidden` 统一隐藏译文、四边框、控制条、拖动手柄、右上角退出键，并同步 `RecorderController.set_region_hidden` 隐藏录制指示条与红框，后台线程不中断；每选区收起仍走原有独立 `bar_collapsed`；设置/托盘 `display.show_master_bar` 双向同步，框选/调整选区时临时隐藏并在结束后恢复 |
+| 悬浮框一键控制（v1.8.1 / v1.8.2） | `app/master_bar.py` 的 `MasterControlBar`：独立置顶透明圆角面板，`WA_ShowWithoutActivating` + `WDA_EXCLUDEFROMCAPTURE`，可拖动（`display.master_pos`）与自身折叠；全局 6 个一键按钮 + 逐选区行动态生成（最多 6 行，超出滚动）。`AppController` 中 `_master_toggle_translate_all / _master_toggle_record_all / _master_start_all_records / _master_toggle_record_pause_all / _master_screenshot_all / _master_toggle_hide_all / _master_toggle_collapse_all / _master_region_action` 编排动作；v1.8.2 起全部录制走错峰队列，排队项显示「■ 取消」可单取消或随「停止全部录制」整队取消；混合状态下全局暂停只暂停正在录制的选区、再点统一继续，全部翻译同理；选区「隐藏选区」由 `RegionSession.set_region_hidden` 统一隐藏译文、四边框、控制条、拖动手柄、右上角退出键，并同步 `RecorderController.set_region_hidden` 隐藏录制指示条与红框，后台线程不中断；每选区收起仍走原有独立 `bar_collapsed`；设置/托盘 `display.show_master_bar` 双向同步，框选/调整选区时临时隐藏并在结束后恢复 |
 
 **译源调度**：`translate.py` 里用一张注册表（`PROVIDERS`）描述 19 个引擎的差异（是否需要 Key、是否离线、语言码映射、批量方式），对外只暴露 `translate_batch()`。`TranslationService` 负责选源：手选主源（+兜底链）或自动链；失败按指数退避冷却，成功「粘住」120 秒；每个引擎共享一个 `requests.Session` 复用 TLS 连接；启动时后台 `precheck()` 并发探测 TCP:443，把不可达的域名直接冷却，避免 `urllib3` 在多个 IP 上轮流超时把一帧拖到 60 秒。
 
@@ -375,7 +384,7 @@ D:\ScreenTranslator
 │  ├─ region_exit.py      每个选区右上角的独立红色「✕」退出按钮（置顶可点、穿透下可点、不进截图）
 │  ├─ overlay.py          透明置顶悬浮窗、译文绘制、穿透切换
 │  ├─ worker.py           后台线程：截图→变化检测/变化区域→增量 ROI OCR（缓存合并去重）/整帧 OCR→翻译（v1.8.0）
-│  ├─ capture.py          mss / PrintWindow / WGC 三种抓屏
+│  ├─ capture.py          mss / PrintWindow / WGC 三种抓屏；v1.8.2 共享截屏中心 `_ScreenCaptureHub`（单线程单 mss 按活跃选区并集抓帧，各调用方裁剪拷贝）
 │  ├─ ocr.py              四种 OCR 引擎 + 行合并成段
 │  ├─ translate.py        19 个在线/Key 引擎 + NLLB/Argos 离线调度、缓存、预热
 │  ├─ offline.py          离线模型下载管理、NLLB 与 Argos(CT2) 本地推理、英语枢转
@@ -385,8 +394,8 @@ D:\ScreenTranslator
 │  ├─ region_edit.py      选区全屏精调编辑器（覆盖全部显示器的虚拟桌面遮罩、8 向缩放手柄、可跨屏拖动移动、完成/取消）
 │  ├─ qt_widgets.py       通用控件：SingleClickButton 防双击重复触发
 │  ├─ recorder.py         自研进程内录屏引擎（v1.7.2：PyAV H.264/VP8、墙钟时间戳音画同步、自适应帧率、输出缩放、时长上限、水印、自动缩放、波纹、指针）
-│  ├─ audio_capture.py    录屏音频（v1.7.1/v1.7.2）：WASAPI 系统声音回环 + 麦克风采集、同步起止、混音与时长精确对齐、AAC/Opus 封装
-│  ├─ recorder_ui.py      录制指示条、录制边框、RecorderController（转发音频提示）
+│  ├─ audio_capture.py    录屏音频（v1.7.1/v1.7.2，v1.8.2 共享 PyAudio+全局锁）：WASAPI 系统声音回环 + 麦克风采集、同步起止、混音与时长精确对齐、AAC/Opus 封装（封装并发限 2 路）
+│  ├─ recorder_ui.py      录制指示条、录制边框、RecorderController（转发音频提示；v1.8.2 `fps_cap` 限帧、非阻塞 `_on_done`、`request_stop/thread_alive/wait_stopped`）
 │  ├─ snapshot.py         截图翻译成图（1:1 原位渲染、置顶预览窗）、区域 OCR 复制
 │  ├─ toolbox.py          Tools3000 风格工具箱（文本翻译窗、剪贴板历史）
 │  ├─ window_picker.py    按窗口选择目标
@@ -395,7 +404,7 @@ D:\ScreenTranslator
 │  ├─ win32util.py        DPI、窗口样式、枚举、PrintWindow、热键
 │  ├─ config.py           配置读写
 │  └─ logging_setup.py    文件日志 + 界面日志总线
-├─ tools\                 开发自检脚本（冒烟测试 / 真实窗口演示）
+├─ tools\                 开发自检脚本（冒烟测试 / 真实窗口演示 / 专项回归；含 v1.8.2 `test_v182_interactions.py`）
 ├─ docs\                  截图
 ├─ requirements.txt       核心依赖
 ├─ requirements-optional.txt
@@ -492,6 +501,9 @@ powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
 **Q8.6：悬浮框一键控制怎么用？单个选区会被一起停掉吗？（v1.8.1）**
 屏幕左上角默认出现「悬浮框一键控制」小面板（按住面板空白处可拖动，位置自动记住；点右上角「收起 ▸」可折成小条；在「设置 → 显示 → 悬浮窗」或托盘菜单可取消「悬浮框一键控制」隐藏它）。第一排是全局按钮：开始/暂停全部翻译、开始/停止全部录制、暂停/继续全部录屏、全部截图、全部隐藏选区、全部收起；下面每个选区各占一行，有该选区专属的「开始/暂停翻译、录制/停止、暂停/继续、截图、隐藏/显示、收起/展开」，点击只作用于这一行对应的选区——例如单独停止第 1 行的录制，第 2、3 行仍在录；单独隐藏或收起第 2 行，第 1、3 行照常显示和翻译。隐藏选区只隐藏该选区的译文悬浮窗、四边框、底部控制条、右上角 ✕ 与录制红框/指示条，后台翻译、录制继续进行，再点「显示」恢复。点「开始全部录制」且开启了「每次询问保存位置」时只弹一次文件夹选择，各选区按 `rec_<时间>_r<序号>.<格式>` 分别保存。进入「框选 / 调整选区」时悬浮框自动临时隐藏，完成或取消后自动恢复。面板不会出现在录屏/截图里。
 
+**Q8.7：一键开启多个选区并全部翻译后，再点「开始全部录制」还会卡死或闪退吗？排队状态怎么操作？（v1.8.2）**
+不会。旧版闪退是两个问题叠加：12 个录制线程同时初始化 `PyAudio` 触发 WASAPI 分支访问冲突（0xC0000005），以及 UI 线程同一帧同步启动全部录制阻塞 1.3 秒以上。v1.8.2 改为全进程共享 PyAudio + 全局锁串行打开音频流，一键录制改为错峰队列（首路立即启动、其余每隔 45ms 启动一路），界面始终可点击；多路并发还按路数限制起始帧率（10 路以上 15fps、7 路以上 18fps、5 路以上 20fps、3 路以上 24fps）并限制编码线程总数，抓屏改由全进程共享的截屏中心一次完成（不再 12 个线程抢 GDI 抓屏）。排队中的选区在悬浮框对应行显示「■ 取消」，点它只取消这一路，其他选区继续启动；此时再点全局「停止全部录制」会立刻取消剩余队列并停止已经开始的录制、各自保存已录部分。排队中的选区也可以直接点右上角 ✕ 退出，不影响其余队列。实测 12 选区 + 全部翻译 + 一键录制 + 系统声音：12 个 MP4 全部 H.264+AAC、约 14fps、0 丢帧、音画时长差 0.01~0.07 秒，全程无崩溃；录制中直接退出程序约 1.7 秒完成并行收尾并保存全部文件。
+
 **Q9：日志在哪？**
 `logs\app.log`（自动轮转，保留 3 份）。设置面板最后一页也能实时看。启动加环境变量 `ST_LOG_LEVEL=DEBUG` 可输出每帧耗时。
 
@@ -519,6 +531,7 @@ powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
 | 录屏音频：系统声音 / 麦克风（v1.7.1） | ✅ | `test_tools3000.py --only recorder` 全部 PASS：8 声道下混 / 44.1k→48k 重采样单元验证、WASAPI 设备枚举（6 个回环 + 2 个麦克风）、播放 440Hz 测试音后默认回环录 MP4 得到 AAC 48000Hz 音轨（解码样本 97280、峰值 0.954）、系统声音+麦克风同时录 WebM 得到 Opus 混音音轨（样本 100352、峰值 0.904）、GIF/WebP 提示不支持音频、音频临时目录无残留；`gui_smoke.py` 106 项 PASS / 0 FAIL（含音频控件/交互/collect）；打包后的独立 exe 也实测带音轨录制 |
 | 录屏音画同步 + 多选区同时录制（v1.7.2） | ✅ | `test_tools3000.py --only recorder` 全 PASS：稀疏时间戳（10 帧/0.875s）视频与音频差 21ms；双选区错峰并发录制两路均成功、音画差 ≤0.02s、两路峰值 0.70/0.92、最大帧间隔 67ms、选区 1 录制中选区 2 开录后仍保持 ~23fps；暂停 1.2s 后成片 2.07s、音画差 34ms；真实 exe 实测（目录版 + 单文件版）1000×600 MP4 视频 4.000s/音频 4.032s（H.264+AAC）、WebM 视频 3.000s/音频 3.002s（VP8+Opus）、1900×1050@30fps MP4 视频 6.033s/音频 6.059s（自动降帧 23~24fps，有声音）；框选遮罩设置 `WDA_EXCLUDEFROMCAPTURE` 不污染旧录像；`gui_smoke.py` 107 项 PASS / 0 FAIL |
 | 悬浮框一键控制（v1.8.1） | ✅ | `tools/test_master_bar.py` 36 项 PASS：默认显示/置顶/空状态；一键开启 3 个选区默认暂停且悬浮框出现 3 行；全局开始/暂停翻译；逐选区开始/暂停互不影响；全局与逐选区隐藏/显示；全局与逐选区收起/展开；「开始全部录制」为 3 个选区生成 3 个独立 MP4；全部暂停/继续录屏；录制中隐藏选区只隐藏指示条/红框、录制继续；单独停止 A/B 不影响其余；全部停止；全部截图 3 张、单选区截图 1 张；悬浮框自身折叠/展开；拖动 (12,12)→(102,82) 并持久化 `display.master_pos`；框选/调整选区时悬浮框自动隐藏并在取消后恢复；设置「悬浮框一键控制」复选框与托盘菜单双向同步。`tools/gui_smoke.py` 107 PASS / 0 FAIL、`tools/test_tools3000.py --only recorder` PASS |
+| 一键录制闪退修复 + 全按键交互优化（v1.8.2） | ✅ | 12 选区 + 全部翻译 + 一键录制 + 系统声音复现脚本：修复前 `EXIT=-1073741819` 闪退；修复后 `EXIT=0`，12 个 MP4 全部 H.264+AAC、约 14fps、0 丢帧、音画时长差 0.01~0.07s；性能剖析 12 选区同时录制界面最大延迟 265ms（修复前 1251ms）、成片 14.2fps（修复前 3.4fps）、音画尾差 max 59ms（修复前 467ms）；`tools/test_v182_interactions.py` 35 项 PASS（排队单独取消、排队中停止全部/关闭选区、快速连点开始停止再开始、混合状态暂停继续、全部截图不中断录制、隐藏状态下停止录制/切换翻译、全部收起/展开、全部翻译混合状态、悬浮框折叠/展开）；`tools/test_master_bar.py` 40 项 PASS、`tools/gui_smoke.py` 107 PASS / 0 FAIL、`tools/test_tools3000.py --only recorder` PASS；录制中直接退出程序并行收尾 1.74s、4 个文件均完整带 AAC 音轨音画差 ≤0.04s |
 | 后台 OCR/翻译/录屏，界面不卡 | ✅ | QThread + 信号；OCR 限制 3 线程、OpenCV 单线程（录制线程进程内 PyAV 编码、不启动外部进程）；静态画面零重复重绘；暂停不空转；多路录制自适应降帧 |
 | 启动默认暂停 | ✅ | `start_paused = true` |
 | 日志 / 异常提示 | ✅ | 文件日志 + 设置内日志面板 + 托盘气泡；未捕获异常写日志并弹窗 |
@@ -573,6 +586,9 @@ cd D:\ScreenTranslator
 
 # 8) 悬浮框一键控制专项自检（v1.8.1：全局与逐选区翻译/录屏/暂停/截图/隐藏/收起、拖动持久化、设置与托盘开关同步）
 .\.venv\Scripts\python.exe tools\test_master_bar.py
+
+# 9) 一键控制 / 多选区交互专项自检（v1.8.2：排队取消、停止全部、快速连点、混合暂停继续、隐藏状态下停止/翻译等）
+.\.venv\Scripts\python.exe tools\test_v182_interactions.py
 ```
 
 这些脚本只用于开发验证，不参与打包。运行日志默认写入 `logs\app.log`。

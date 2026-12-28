@@ -86,12 +86,21 @@ _ACTIVE_ENCODERS = 0
 
 
 def _acquire_encoder_threads() -> int:
-    """登记一个活动编码器并返回它应使用的编码线程数（每路 2~4 线程，多路并行时自动均分）。"""
+    """登记一个活动编码器并返回它应使用的编码线程数。
+
+    v1.8.2：多路并发的编码线程预算固定封顶在 4 线程总量：1~2 路每路最多 2~4 线程；
+    3~4 路每路 2 线程；5 路及以上每路只用 1 线程（例如 12 路一键录制时共 12 个编码线程，
+    而不是旧实现的 24+ 个），避免 x264 线程把 CPU 占满导致界面卡死。
+    """
     global _ACTIVE_ENCODERS
     with _ENC_LOCK:
         _ACTIVE_ENCODERS += 1
         n = _ACTIVE_ENCODERS
     cpu = os.cpu_count() or 4
+    if n >= 5:
+        return 1
+    if n >= 3:
+        return 2
     return max(2, min(4, max(1, int(cpu) // max(1, n))))
 
 
@@ -993,6 +1002,8 @@ class RecorderThread(QThread):
         adapt_bad = 0
         adapt_good = 0
         adapt_drop_start = 0
+        last_out_frame = None          # v1.8.2：最后一帧，用于收尾补齐音画尾差
+        last_pts = -1
 
         try:
             while not self._stop_evt.is_set() and not err_msg:
@@ -1002,7 +1013,9 @@ class RecorderThread(QThread):
                     frame = None
                     if grabber is not None:
                         try:
-                            frame = grabber.grab((rect[0], rect[1], ow, oh))
+                            frame = grabber.grab((rect[0], rect[1], ow, oh),
+                                                 min_interval=interval, fresh=True,
+                                                 max_age=max(0.05, interval * 1.5))
                         except Exception:
                             frame = None
                     if frame is None or frame.shape[0] != oh or frame.shape[1] != ow:
@@ -1076,7 +1089,10 @@ class RecorderThread(QThread):
                     iter_start = now
                     frame = None
                     try:
-                        frame = grabber.grab((rect[0], rect[1], ow, oh)) if grabber is not None else None
+                        frame = (grabber.grab((rect[0], rect[1], ow, oh),
+                                              min_interval=interval, fresh=True,
+                                              max_age=max(0.05, interval * 1.5))
+                                 if grabber is not None else None)
                     except Exception:
                         frame = None
                     if frame is None or frame.shape[0] != oh or frame.shape[1] != ow:
@@ -1111,6 +1127,8 @@ class RecorderThread(QThread):
                         break
                     if writer.submit(out, tick_pts):
                         frames_written += 1
+                        last_out_frame = out
+                        last_pts = tick_pts
                     if writer.error is not None:
                         err_msg = f"编码写入失败：{writer.error}"
                         break
@@ -1139,7 +1157,9 @@ class RecorderThread(QThread):
                 # ---- 自适应帧率（v1.8.0）：按抓帧耗时 + 异步编码耗时 + 队列丢帧综合判断 ----
                 # 多选区同时录制、OCR/翻译也在运行时，各路编码器会自动让出 CPU，避免画面长时间停住。
                 if fmt in VIDEO_CODECS:
-                    work_dt = max(0.001, finish - (iter_start if not is_first else t0))
+                    # v1.8.2：共享抓屏下等待下一帧属于正常节奏，不计入「单帧处理耗时」，
+                    # 只统计合成/提交耗时，避免误判负载而一路降帧。
+                    work_dt = max(0.001, finish - compose_t)
                     work_ema = work_dt if work_ema <= 0.0 else work_ema * 0.8 + work_dt * 0.2
                     adapt_frames += 1
                     win_elapsed = active_now - adapt_win_start
@@ -1161,7 +1181,7 @@ class RecorderThread(QThread):
                         if adapt_bad >= 2:
                             new_fps = max(min_fps, target_fps * 0.8)
                             if new_fps <= target_fps - 0.25:
-                                log.info("录制性能自适应降帧：%.1f → %.1f fps（抓帧 %.1fms，编码 %.1fms，丢帧 %d，实测 %.1f fps）",
+                                log.info("录制性能自适应降帧：%.1f → %.1f fps（单帧处理 %.1fms，编码 %.1fms，丢帧 %d，实测 %.1f fps）",
                                          target_fps, new_fps, work_ema * 1000.0, enc_ema * 1000.0,
                                          dropped_win, achieved)
                                 target_fps = new_fps
@@ -1207,6 +1227,21 @@ class RecorderThread(QThread):
                     grabber.close()
                 except Exception:
                     pass
+            # v1.8.2：收尾补齐尾帧——共享抓屏/等待造成的末帧到停止时刻空档（通常 20~100ms）
+            # 若不补，视频流比音频短一截，播放器尾部会出现音画不同步。这里用最后一帧保持到停止时刻。
+            if (not err_msg and fmt in VIDEO_CODECS and writer is not None
+                    and writer.error is None and last_out_frame is not None and last_pts >= 0
+                    and t0 is not None and active_elapsed > 0.02):
+                tail = active_elapsed - (last_pts / float(fps))
+                if tail > 0.5 / float(fps):
+                    final_pts = max(last_pts + 1, int(round(active_elapsed * fps)) - 1)
+                    try:
+                        if writer.submit(last_out_frame, final_pts):
+                            frames_written += 1
+                        if writer.error is not None:
+                            err_msg = f"编码写入失败：{writer.error}"
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("写入收尾帧失败: %s", exc)
             try:
                 if writer is not None:
                     writer.close()
