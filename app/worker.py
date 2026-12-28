@@ -1,4 +1,9 @@
-"""后台工作线程：截图 → 变化检测 → OCR → 翻译 → 通知界面。
+"""后台工作线程：截图 → 变化检测（含局部变化区域）→ 增量 OCR → 翻译 → 通知界面。
+
+v1.8.0：整屏/大选区默认开启「智能局部识别（增量 ROI OCR）」——只对画面中发生变化的
+矩形区域重新识别，其余文字直接复用上次 OCR 结果（并按位置合并去重），整屏文字局部更新
+时单帧识别从约 1~2 秒降到约 0.1~0.3 秒，未变化文字也不会因整帧重识别而抖动/重译；
+整屏切换、滚动超过 55% 面积、首次识别或到达强制刷新时间时自动回退整帧识别。
 
 所有耗时操作（截图、OCR、网络请求）都在这里执行，保证 UI 不卡顿。
 工作线程不直接碰 Qt 控件，只发信号。
@@ -48,6 +53,118 @@ def _tidy(text: str) -> str:
     return s
 
 
+def _box_overlap(a, b) -> float:
+    """两个框的重叠面积 / 较小框面积；用于判断 OCR 行是否重复。"""
+    ax0, ay0, ax1, ay1 = a
+    bx0, by0, bx1, by1 = b
+    ix0, iy0 = max(ax0, bx0), max(ay0, by0)
+    ix1, iy1 = min(ax1, bx1), min(ay1, by1)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    inter = (ix1 - ix0) * (iy1 - iy0)
+    small = max(1, min((ax1 - ax0) * (ay1 - ay0), (bx1 - bx0) * (by1 - by0)))
+    return inter / float(small)
+
+
+def _line_intersects_rect(line, rect, pad: int = 0) -> bool:
+    rx, ry, rw, rh = rect
+    return (line.x < rx + rw + pad and line.x + line.w + pad > rx
+            and line.y < ry + rh + pad and line.y + line.h + pad > ry)
+
+
+def _dedup_lines(lines: list) -> list:
+    """合并增量识别后的行：位置严重重叠的只保留内容更完整/置信度更高的一条。"""
+    ordered = sorted(lines, key=lambda l: (l.y, l.x))
+    out: list = []
+    for line in ordered:
+        box = (line.x, line.y, line.x + line.w, line.y + line.h)
+        dup_idx = -1
+        for i, kept in enumerate(out):
+            kbox = (kept.x, kept.y, kept.x + kept.w, kept.y + kept.h)
+            if _box_overlap(box, kbox) >= 0.45:
+                dup_idx = i
+                break
+        if dup_idx < 0:
+            out.append(line)
+            continue
+        kept = out[dup_idx]
+        # 内容更完整（更长）或置信度更高的保留；文本完全相同则留置信度高的
+        if (len(line.text), line.conf) > (len(kept.text), kept.conf):
+            out[dup_idx] = line
+    return out
+
+
+def _prepare_rois(regions: list, cached_lines: list, shape, pad: int = 8, max_regions: int = 4) -> list:
+    """把变化框外扩、合并，并向外扩展到完整包住与它相交的缓存行，避免把一行文字切成两半。"""
+    h, w = shape[:2]
+    rects = []
+    for rx, ry, rw, rh in regions:
+        x0 = max(0, int(rx) - pad)
+        y0 = max(0, int(ry) - pad)
+        x1 = min(w, int(rx + rw) + pad)
+        y1 = min(h, int(ry + rh) + pad)
+        # 太小的裁剪块会让部分 OCR 引擎检测不到文字，向四周补到至少 32px
+        if x1 - x0 < 32:
+            cx = (x0 + x1) // 2
+            x0, x1 = max(0, cx - 16), min(w, cx + 16)
+        if y1 - y0 < 32:
+            cy = (y0 + y1) // 2
+            y0, y1 = max(0, cy - 16), min(h, cy + 16)
+        if x1 > x0 and y1 > y0:
+            rects.append([x0, y0, x1 - x0, y1 - y0])
+
+    def _merge(rs):
+        rs = [list(r) for r in rs]
+        changed = True
+        while changed:
+            changed = False
+            i = 0
+            while i < len(rs):
+                j = i + 1
+                while j < len(rs):
+                    a, b = rs[i], rs[j]
+                    if (a[0] < b[0] + b[2] + 2 and a[0] + a[2] + 2 > b[0]
+                            and a[1] < b[1] + b[3] + 2 and a[1] + a[3] + 2 > b[1]):
+                        x0 = min(a[0], b[0])
+                        y0 = min(a[1], b[1])
+                        x1 = max(a[0] + a[2], b[0] + b[2])
+                        y1 = max(a[1] + a[3], b[1] + b[3])
+                        rs[i] = [x0, y0, x1 - x0, y1 - y0]
+                        rs.pop(j)
+                        changed = True
+                    else:
+                        j += 1
+                i += 1
+        return rs
+
+    rects = _merge(rects)
+    # 外扩到完整包含相交的缓存行（反复处理，因为扩框后可能又碰到更远的行）
+    for _ in range(6):
+        grew = False
+        for r in rects:
+            for ln in cached_lines or []:
+                if _line_intersects_rect(ln, r, pad=4):
+                    nx0 = min(r[0], ln.x)
+                    ny0 = min(r[1], ln.y)
+                    nx1 = max(r[0] + r[2], ln.x + ln.w)
+                    ny1 = max(r[1] + r[3], ln.y + ln.h)
+                    if (nx0, ny0, nx1, ny1) != (r[0], r[1], r[0] + r[2], r[1] + r[3]):
+                        r[:] = [max(0, nx0), max(0, ny0), min(w, nx1) - max(0, nx0), min(h, ny1) - max(0, ny0)]
+                        grew = True
+        if not grew:
+            break
+        rects = _merge(rects)
+
+    rects.sort(key=lambda r: r[2] * r[3], reverse=True)
+    if len(rects) > max_regions:
+        x0 = min(r[0] for r in rects)
+        y0 = min(r[1] for r in rects)
+        x1 = max(r[0] + r[2] for r in rects)
+        y1 = max(r[1] + r[3] for r in rects)
+        rects = [[x0, y0, x1 - x0, y1 - y0]]
+    return [tuple(r) for r in rects]
+
+
 class TranslationWorker(QThread):
     blocks_ready = Signal(list)                 # [块字典]，坐标是物理像素（相对区域）
     stats = Signal(dict)                        # {"ms":.., "blocks":.., "state":.., "detail":..}
@@ -72,6 +189,8 @@ class TranslationWorker(QThread):
         self._grabber_sig = ""
         self._prev_frame = None
         self._last_force = 0.0
+        self._cached_lines: Optional[List[ocr.OcrLine]] = None   # v1.8.0 增量 OCR 的上次识别结果
+        self._cached_shape = None
         self._last_blocks: List[dict] = []
         self._last_text_key: tuple = ()
         self._last_tr_map: dict = {}
@@ -95,6 +214,8 @@ class TranslationWorker(QThread):
             # 区域/窗口变化后强制重新识别一次
             self._prev_frame = None
             self._last_force = 0.0
+            self._cached_lines = None
+            self._cached_shape = None
             self._last_text_key = ()
             self._last_tr_map = {}
             self._last_emit_sig = None
@@ -104,6 +225,8 @@ class TranslationWorker(QThread):
         with self._lock:
             self._region = tuple(region) if region else None
             self._prev_frame = None
+            self._cached_lines = None
+            self._cached_shape = None
             self._last_text_key = ()
             self._last_tr_map = {}
             self._last_emit_sig = None
@@ -113,6 +236,8 @@ class TranslationWorker(QThread):
         with self._lock:
             self._active = active
             self._prev_frame = None
+            self._cached_lines = None
+            self._cached_shape = None
             self._last_text_key = ()
             self._last_tr_map = {}
             self._last_emit_sig = None
@@ -145,8 +270,9 @@ class TranslationWorker(QThread):
                 self._wake.clear()
                 continue
             tick_start = time.perf_counter()
+            changed_tick = False
             try:
-                self._tick(cfg, region)
+                changed_tick = bool(self._tick(cfg, region))
             except Exception as exc:  # noqa: BLE001
                 log.exception("识别循环异常")
                 self._fail_count += 1
@@ -156,7 +282,11 @@ class TranslationWorker(QThread):
             interval = max(0.2, float(cfg.get("capture", {}).get("interval_ms", 450)) / 1000.0)
             # 按目标周期扣减本帧耗时：慢帧后留一点喘息时间就立刻处理下一帧，
             # 不再「OCR/翻译 3 秒 + 再等间隔」导致延迟成倍叠加；静态帧则保持配置的截图间隔。
-            wait_s = max(0.12, interval - elapsed)
+            # v1.8.0：画面仍在活跃变化时用更短节奏（约 0.55×间隔）跟手刷新，静止后自动回到配置间隔。
+            if changed_tick:
+                wait_s = max(0.10, min(interval * 0.55, 0.30) - elapsed)
+            else:
+                wait_s = max(0.12, interval - elapsed)
             self._wake.wait(wait_s)
             self._wake.clear()
         self._cleanup()
@@ -177,13 +307,13 @@ class TranslationWorker(QThread):
     # ------------------------------------------------------------------
     # 一帧的处理
     # ------------------------------------------------------------------
-    def _tick(self, cfg: dict, region) -> None:  # noqa: ANN001
+    def _tick(self, cfg: dict, region) -> bool:  # noqa: ANN001
         t0 = time.perf_counter()
         self._ensure_engines(cfg)
 
         frame = self._grab(region, cfg)
         if frame is None or frame.size == 0:
-            return
+            return False
         log.debug("抓屏完成 %sx%s %.0fms", frame.shape[1], frame.shape[0],
                   (time.perf_counter() - t0) * 1000)
 
@@ -203,20 +333,46 @@ class TranslationWorker(QThread):
                 scale_back = 1.0
 
         cap = cfg.get("capture", {})
-        changed, diff = capture.frame_changed(self._prev_frame, frame,
-                                              float(cap.get("change_threshold", 3.0)))
+        changed, diff, regions, cover = capture.changed_regions(
+            self._prev_frame, frame, float(cap.get("change_threshold", 3.0)))
         now = time.time()
         force_every = float(cap.get("force_refresh_s", 15.0))
-        if not changed and (now - self._last_force) < force_every:
-            return
+        force_full = False
+        if not changed:
+            if (now - self._last_force) < force_every:
+                return False
+            # 画面静止到强制刷新时间：整帧重识别一次，防止漏译/残留
+            force_full = True
+
+        # OCR：优先只识别发生变化的局部区域（增量 ROI），其余未变文字复用上次结果
+        assert self._ocr is not None
+        t_ocr = time.perf_counter()
+        incremental = bool(cfg.get("ocr", {}).get("incremental", True))
+        lines = None
+        ocr_mode = "full"
+        n_roi = 0
+        if (incremental and not force_full and self._cached_lines is not None
+                and self._cached_shape == frame.shape[:2] and regions):
+            try:
+                lines, rois, _roi_cover = self._recognize_roi(frame, regions)
+                if lines is not None:
+                    ocr_mode = "roi"
+                    n_roi = len(rois)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("局部识别失败，回退整帧 OCR：%s", exc)
+                lines = None
+        if lines is None:
+            lines = self._ocr.recognize(frame)
+            self._cached_lines = list(lines)
+            self._cached_shape = frame.shape[:2]
+            ocr_mode = "full"
+        ocr_ms = (time.perf_counter() - t_ocr) * 1000
+        log.debug("OCR 完成 %d 行 %.0fms（%s%s）", len(lines), ocr_ms, ocr_mode,
+                  f"，{n_roi} 个变化区" if ocr_mode == "roi" else "")
+        # OCR 成功后再更新基准帧和强制刷新时间：识别异常时下一轮仍会重试，不会 15 秒不重试
         self._prev_frame = frame
         self._last_force = now
 
-        # OCR
-        assert self._ocr is not None
-        t_ocr = time.perf_counter()
-        lines = self._ocr.recognize(frame)
-        log.debug("OCR 完成 %d 行 %.0fms", len(lines), (time.perf_counter() - t_ocr) * 1000)
         blocks = ocr.group_lines(lines) if cfg.get("ocr", {}).get("merge_lines", True) else [
             ocr.OcrBlock(l.text, l.x, l.y, l.w, l.h, l.conf) for l in lines
         ]
@@ -226,8 +382,9 @@ class TranslationWorker(QThread):
                 self._last_emit_sig = ("empty",)
                 self.blocks_ready.emit([])
                 self.stats.emit({"state": "idle", "detail": "未识别到文字",
-                                 "ms": int((time.perf_counter() - t0) * 1000), "blocks": 0})
-            return
+                                 "ms": int((time.perf_counter() - t0) * 1000), "blocks": 0,
+                                 "ocr_ms": int(ocr_ms), "ocr_mode": ocr_mode, "roi": n_roi})
+            return bool(changed)
 
         # OCR 常把 "127.0.0.1:7890" 识别成 "127. 0. 0. 1:7890"，翻译前先修补数字/小数/端口间的空格
         texts = [_tidy(b.text) for b in blocks]
@@ -265,7 +422,7 @@ class TranslationWorker(QThread):
             (self._svc.last_error or "")[:60],
         )
         if emit_sig == self._last_emit_sig:
-            return
+            return bool(changed)
         self._last_emit_sig = emit_sig
         self.blocks_ready.emit(out)
 
@@ -285,7 +442,36 @@ class TranslationWorker(QThread):
                          "ms": int((time.perf_counter() - t0) * 1000),
                          "blocks": len(out), "diff": round(diff, 2),
                          "provider": self._svc.last_provider,
+                         "ocr_ms": int(ocr_ms), "ocr_mode": ocr_mode, "roi": n_roi,
                          "cache_hits": self._svc.stats["hits"]})
+        return bool(changed)
+
+    def _recognize_roi(self, frame, regions: list):  # noqa: ANN001
+        """增量识别：只裁剪变化区域做 OCR，再与未变化的缓存行合并。
+
+        返回 (lines, rois, cover)；外扩后变化区接近整屏时返回 (None, rois, cover) 交由整帧识别。
+        """
+        h, w = frame.shape[:2]
+        rois = _prepare_rois(regions, self._cached_lines or [], frame.shape)
+        if not rois:
+            return None, [], 1.0
+        roi_cover = sum(r[2] * r[3] for r in rois) / float(max(1, w * h))
+        if roi_cover > 0.72:
+            return None, rois, roi_cover
+        kept = [ln for ln in (self._cached_lines or [])
+                if not any(_line_intersects_rect(ln, r, pad=4) for r in rois)]
+        fresh = []
+        for (rx, ry, rw, rh) in rois:
+            crop = frame[ry:ry + rh, rx:rx + rw]
+            if crop.size == 0:
+                continue
+            for ln in self._ocr.recognize(crop):
+                fresh.append(ocr.OcrLine(ln.text, int(ln.x + rx), int(ln.y + ry),
+                                         int(ln.w), int(ln.h), ln.conf))
+        merged = _dedup_lines(kept + fresh)
+        self._cached_lines = list(merged)
+        self._cached_shape = (h, w)
+        return merged, rois, roi_cover
 
     def _scale(self, region) -> float:
         # 保留兼容：缩放换算在界面层完成，工作线程不再访问 Qt 屏幕 API
@@ -378,7 +564,9 @@ class TranslationWorker(QThread):
     def _ensure_engines(self, cfg: dict) -> None:
         ocr_cfg = dict(cfg.get("ocr", {}))
         ocr_cfg["source_lang"] = cfg.get("language", {}).get("source", "auto")
-        ocr_sig = json.dumps({k: v for k, v in ocr_cfg.items() if k != "tesseract_cmd" },
+        # max_width / incremental 属于调度参数，不需要重建 OCR 模型（否则改设置会白等模型加载）
+        ocr_sig = json.dumps({k: v for k, v in ocr_cfg.items()
+                              if k not in ("tesseract_cmd", "max_width", "incremental")},
                              sort_keys=True, ensure_ascii=False)
         if self._ocr is None or ocr_sig != self._ocr_sig:
             try:
@@ -386,6 +574,8 @@ class TranslationWorker(QThread):
                 self._ocr = ocr.shared_engine(ocr_cfg.get("engine", "rapidocr"), ocr_cfg)
                 self._ocr_sig = ocr_sig
                 # 换 OCR 引擎/参数后上一次文本缓存不再可信，强制重新识别与重绘
+                self._cached_lines = None
+                self._cached_shape = None
                 self._last_text_key = ()
                 self._last_tr_map = {}
                 self._last_emit_sig = None

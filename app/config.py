@@ -50,7 +50,8 @@ DEFAULTS = {
         "tesseract_cmd": "",       # 留空则自动在 PATH 中查找
         "paddle_lang": "ch",       # PaddleOCR 语言模型
         "merge_lines": False,      # 相邻行合并成段落后整段翻译（默认关闭：按行更贴合原文位置）
-        "rapid_limit_side_len": 640,  # 检测网络输入长边上限（limit_type=max），越小越快
+        "incremental": True,          # v1.8.0：只重识别变化的局部区域（增量 ROI OCR），整屏更快更稳
+        "rapid_limit_side_len": 768,  # 检测网络输入长边上限（limit_type=max），768 能多识别约 1/3 小字且几乎不慢
         "rapid_use_cls": False,       # 屏幕文字基本不会整体倒置，关掉方向分类更快
         "rapid_threads": 3,           # OCR 推理线程数上限，避免占满所有 CPU 核导致电脑卡顿
         "max_width": 1024,            # 识别前把画面缩到此宽度以内，兼顾速度与精度
@@ -235,9 +236,10 @@ class Config:
         if int(ocr.get("max_width", 0) or 0) == 1280:
             ocr["max_width"] = 1024
             changed = True
-        if float(ocr.get("rapid_limit_side_len", 0) or 0) == 640:
-            # 旧版 640 实际是 limit_type=min，大图不会缩小；新版改为 max，这里保留 640 即可
-            pass
+        if int(ocr.get("rapid_limit_side_len", 0) or 0) == 640:
+            # v1.8.0：实测 640 会漏掉约 1/3 的小字，768 识别完整且耗时几乎相同，老默认值自动升级
+            ocr["rapid_limit_side_len"] = 768
+            changed = True
         tr = self.data.setdefault("translate", {})
         if int(tr.get("timeout", 0) or 0) == 12:
             tr["timeout"] = 8

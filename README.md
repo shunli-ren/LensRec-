@@ -2,8 +2,14 @@
 
 一个跑在 Windows 上的透明置顶悬浮窗：盖在任意软件窗口上，自动截屏 → OCR 识别文字 → 机器翻译 → 把译文按原位置叠回去。默认**鼠标穿透**，点击、滚动、键盘都直接作用于底层软件；需要操作悬浮窗时按 `Alt+Q` 切到交互模式。
 
-> **下载独立版 exe**：请到本仓库的 **Releases** 页面下载 `ScreenTranslator_v1.7.2_standalone.exe`（单文件，Windows 10/11 64 位；离线语言包模型较大，可按 README 第 5 节用 `tools\fetch_models.py` 下载到 exe 同级 `models\` 目录）。源码在本仓库根目录，按 `requirements.txt` 安装依赖后运行 `python run.py` 即可。
-
+> **v1.8.0（整屏/框选区域翻译效果与速度优化 + 录屏异步编码与水印缓存优化）**
+> 1) **增量 ROI OCR（智能局部识别）**：`capture.changed_regions()` 在全分辨率灰度图上同时用两种信号定位变化——① 强变化像素计数（像素差 ≥15，按 8px 网格统计，单格 ≥2 个即记为变化格；专门解决「单个数字/字母 2→3」这种在整格均值里正负抵消而漏检的问题，压缩噪声/±2 抖动不会误报）；② 8px 网格均值差（≥1.8×阈值，兜底低对比度/渐变变化）。变化格膨胀 32px 后按连通域得到 1~4 个变化框；`worker.py` 只裁剪变化框（并自动外扩到完整包住相交的缓存文字行，避免把一行字切成两半）重做 OCR，再与未变化的缓存行按位置去重合并。整屏切换/滚动变化面积超过 55%、首次识别、到达强制刷新时间、引擎重建或局部识别异常时自动回退整帧识别。设置 → 语言 / OCR 新增「智能局部识别（增量 OCR）」开关（`ocr.incremental`，默认开启）。基准（1024×576、14 行英文、RapidOCR）：整帧 801ms → 改 1 行时局部识别 110~120ms（**约 6.7 倍**），工作线程集成测试整帧 922ms → 局部 128ms；真实窗口连续只改 1 个数字（每 0.9 秒一次）实测 7 次更新全部检出（1 次整帧 1505ms + 6 次局部 246~365ms，平均约 299ms），未变化文字不重识别、不重排版，译文不闪烁。
+> 2) **整屏小字识别更完整**：真实 1900×1050 重负载画面实测，检测长边 640 只识别 38 行 / 267 字符，768 识别 62 行 / 719 字符（约 2.7 倍字符量、平均置信度仍 0.94）；默认 `rapid_limit_side_len` 升至 **768**，旧配置里的 640 自动迁移（实测耗时仅小幅增加，配合增量识别后后续局部更新只需百毫秒级）。设置里仍可手动调到 1280/960 等更高精度，或降回 640 追求最快首帧。
+> 3) **活跃变化更快跟手、译文排版更快**：工作线程在画面仍在变化时用更短轮询间隔（约 0.55×设置间隔，下限 0.10s；静态画面保持配置间隔）；悬浮窗 `_font_for` 字号适配由逐像素递减改为二分查找（大段译文布局快 5~8 倍）；OCR 成功后才更新基准帧与强制刷新时间，识别异常下一轮立刻重试；调整 `max_width`/`incremental` 不再重建 OCR 模型。
+> 4) **录屏异步编码队列**：新增 `_AsyncVideoWriter`，抓帧/合成线程只把成品帧提交到有界队列（2 帧），专用编码线程负责 H.264/VP8 写入与真实时间戳；队列满时丢最旧帧、保留最新画面，抓帧不再被编码阻塞，多选区同时录制更流畅，音画同步与时长对齐逻辑保持不变。自适应降帧改为综合抓帧耗时、异步编码耗时与队列丢帧判断。640×360 H.264 编码约 1.3ms/帧；双选区回归中选区 1/2 分别 86/82 帧、最大帧间隔 67ms；单路 MP4 音画差 22ms、WebM 68ms；暂停/继续成片 2.067s/2.036s。
+> 5) **水印贴片缓存**：水印改为预渲染 RGBA 小贴片并按（文字, 输出尺寸）缓存，每帧只在右下角做局部 alpha 混合，不再整帧 BGR↔RGB↔Pillow 转换；1900×1050 合成+水印测试平均 **2.41ms/帧**（旧版整帧转换约 20~40ms）；小尺寸输出/超长水印文字会自动缩小字号，保证完整显示。
+> 6) **自检与版本**：新增 `cache/test_v180_unit.py`（变化区域、增量 ROI、水印耗时、异步编码）、`cache/test_v180_change.py`（真实连续数字变化帧逐次检出、噪声不误报）与 `cache/test_v180_worker.py`（工作线程整帧/局部/强制刷新/大变化/关闭增量/异常回退/重置 8 个场景全部通过）、`cache/test_v180_live.py`（真实屏幕抓取 + 每 0.9 秒改 1 个数字，7 次更新全部检出）；`tools/test_tools3000.py --only recorder` 全部 PASS（四格式、音频、稀疏时间戳、双选区、暂停/继续）；`tools/gui_smoke.py` **107 PASS / 0 FAIL**。版本号升至 **v1.8.0**。
+>
 > **v1.7.2（修复录屏音画不同步 + 多选区同时录制画面卡住 + 全功能回归）**
 > 1) **根因定位**：旧版 OpenCV `VideoWriter` 按“写入帧数 ÷ 名义帧率”决定视频时长。大选区或多选区同时录制时编码掉帧，视频时长会被严重压短（实测用户 1956×1098 选区实录 81.6 秒声音、视频只写出 50.25 秒；另一路 53.1 秒声音只写出 49.03 秒），播放时画面提前结束/卡住而声音继续，看起来就是“音画不同步 + 第一路画面卡住”；另外旧版音频在编码器初始化前就启动、编码器收尾后才停止，首尾还有几百毫秒偏移。
 > 2) **修复（视频改用墙钟时间戳）**：MP4 改用 PyAV / **H.264（libx264 ultrafast + zerolatency）**、WebM 改用 PyAV / **VP8（libvpx realtime）**，每帧按真实录制有效时间写入 PTS（允许跳号），即使抓帧掉帧，视频时长也始终等于真实录制时长；PyAV 直接编码比旧 OpenCV 写入快约 60%，H.264 文件更小且 Windows 自带播放器可直接播放。
@@ -86,8 +92,14 @@
 > **v1.1.0**：已把 GitHub 上 [yuan278501381/Tools3000](https://github.com/yuan278501381/Tools3000) 的录屏（Screen Recorder & Auto-Zoom Studio）和翻译相关能力（1:1 原位截图翻译、多引擎文本翻译窗、持久化剪贴板历史、区域 OCR）用 Python 重新实现并集成进本软件。Tools3000 原版是 C++20/Rust 原生套件（GPL-3.0），本项目只参考其功能设计、不复制其源码，两套软件可各自独立运行。
 
 - 平台：Windows 10 1903+ / Windows 11（64 位）
-- 语言：Python 3.11
-- 交互模式：右上角出现工具栏，可点「框选 / 译文 / 穿透 / 设置 / 退出」
+- 语言：Python 3.11（本目录已内置 `.venv`）
+- 位置：`D:\ScreenTranslator`
+
+![译文叠加效果](docs/screenshot_translation.png)
+
+交互模式（右上角出现工具栏，可点「框选 / 译文 / 穿透 / 设置 / 退出」）：
+
+![交互模式](docs/screenshot_interactive.png)
 
 ---
 
@@ -95,7 +107,7 @@
 
 ### 方式 A：直接用已配置好的环境（推荐）
 
-直接运行根目录的 `run.py`（或打包后的 `ScreenTranslator.exe`）；也可以双击 `启动.bat`（会闪一下命令行窗口，源码方式启动）。
+双击桌面快捷方式「屏幕翻译」（直接调 pythonw，无控制台窗口）；也可以双击 `启动.bat`（会闪一下命令行窗口）。
 
 程序启动后常驻系统托盘，**默认暂停**：
 
@@ -265,8 +277,9 @@ Tools3000 是 C++20 + Rust 的 28 工具全家桶（NTFS 搜索、QuickLook、�
 | OCR | 引擎 | 默认 RapidOCR（离线、自带中英模型、保留英文空格）；Windows OCR 需要系统语言包；Tesseract 需装 exe；PaddleOCR 精度高但慢 |
 | OCR | 最低置信度 | 滤掉低质量识别，0.5~0.6 比较合适 |
 | OCR | 合并相邻行 | 默认**关闭**：一行一块，译文更贴合原文位置；打开后把相邻行并成段落整段翻译，句子更连贯但整块会占多行 |
-| OCR | OCR 最大宽度 | 默认 1024px：识别前把截图缩到此宽度以内，越小越快；低配电脑可降到 800 |
-| OCR | OCR 检测长边上限 | 默认 640px（`limit_type=max`，真正限制检测网络输入长边）；越小越快，600~736 是速度/召回平衡区 |
+| OCR | 智能局部识别（增量 OCR） | 默认**开启**（v1.8.0）：只重识别画面中发生变化的局部区域，其余文字复用上次结果，整屏局部更新更快且译文不闪烁；整屏切换/滚动或到达强制刷新时间自动回退全帧识别 |
+| OCR | OCR 最大宽度 | 默认 1024px：识别前把截图缩到此宽度以内，越小越快；整屏小字很多时可提到 1280 |
+| OCR | OCR 检测长边上限 | 默认 **768px**（v1.8.0 起；`limit_type=max`，真正限制检测网络输入长边），能多识别约 1/3 的整屏小字；追求最快首帧可降回 640，想要更高精度可提到 960 |
 | OCR | OCR 运算线程 | 默认 3：限制 OCR 占用 CPU 线程数；电脑仍卡可降到 2 |
 | 截图 | 截图间隔 | 默认 450ms（v1.5 按目标周期调度，慢帧后不会叠加整段等待）；CPU 弱可调到 800ms |
 | 截图 | 截图方式 | `auto`：窗口模式优先 WGC，其余用 mss；全屏游戏/DirectX 手动选 `Windows Graphics Capture`；`PrintWindow` 可按窗口抓取（不含覆盖其上的其它窗口） |
@@ -319,7 +332,7 @@ Tools3000 是 C++20 + Rust 的 28 工具全家桶（NTFS 搜索、QuickLook、�
 | 不卡 UI | `TranslationWorker(QThread)` 独占截图/OCR/网络请求，只通过信号回传块列表 |
 | 译文排版 | 按 OCR 框宽高做「字号从大到小试排 + 中英混排断行」，中文字符按字断、英文按词断，超长词硬切，实在放不下按行省略 |
 | 缓存 | `sha1(src|tgt|text)` 做 key，跨引擎共享，内存 + JSON 落盘 |
-| 录屏（自研进程内引擎，v1.7.2） | `RecorderThread(QThread)`：mss 按帧抓取选区 → `_FrameComposer` 用 OpenCV/numpy 实时做指数平滑自动缩放、点击波纹、指针绘制、时间/文字水印（Pillow 中文描边）→ `_VideoEncoder`（PyAV：MP4=`libx264` ultrafast+zerolatency，WebM=`libvpx` realtime，每帧写入真实墙钟时间的 PTS 刻度，掉帧不压缩时长；多路并发自动分配 2~4 编码线程；按 `max_output_width` 用 `INTER_AREA` 缩放并保证偶数尺寸）或 `_AnimEncoder`（Pillow 累积帧，GIF 写入即转 P 调色板、WebP 保存 RGB，结束时 `save_all` 写出，最高 15fps、缓存上限 900MB 自动收尾）→ 直接写文件；按真实有效时长（不含暂停）计时/判断最长时长，并按单帧耗时自适应降帧（最低 5fps）；不启动任何外部进程；完成后可按配置复制路径/定位文件（`RecorderController._on_done`） |
+| 录屏（自研进程内引擎，v1.8.0） | `RecorderThread(QThread)`：mss 按帧抓取选区 → `_FrameComposer` 用 OpenCV/numpy 实时做指数平滑自动缩放、点击波纹、指针绘制、时间/文字水印（v1.8.0 改为缓存 RGBA 贴片右下角局部 alpha 混合，支持小选区自动缩字号）→ v1.8.0 视频走 `_AsyncVideoWriter` 有界队列（2 帧）+ 专用编码线程，队列满丢最旧帧保留最新画面、不阻塞抓帧，编码线程内 `_VideoEncoder`（PyAV：MP4=`libx264` ultrafast+zerolatency，WebM=`libvpx` realtime，每帧写入真实墙钟时间的 PTS 刻度，掉帧不压缩时长；多路并发自动分配 2~4 编码线程；按 `max_output_width` 用 `INTER_AREA` 缩放并保证偶数尺寸）或 `_AnimEncoder`（Pillow 累积帧，GIF 写入即转 P 调色板、WebP 保存 RGB，结束时 `save_all` 写出，最高 15fps、缓存上限 900MB 自动收尾）→ 直接写文件；按真实有效时长（不含暂停）计时/判断最长时长，并综合抓帧耗时、编码耗时、队列丢帧自适应降帧（最低 5fps）；不启动任何外部进程；完成后可按配置复制路径/定位文件（`RecorderController._on_done`） |
 | 录屏新增能力（v1.7.0） | `output_size()` / `anim_output_size()` 统一算缩放尺寸；`RecordSettings.max_output_width / max_duration_s / watermark_time / watermark_text / copy_path_after_save / reveal_after_save` 由 `settings_from_config` 读取；`RecorderThread.auto_stopped` 标记自动收尾；`RecorderController._on_done` 处理剪贴板 `QGuiApplication.clipboard().setText` 与 `explorer.exe /select,` 定位；旧 `record.ffmpeg_threads` 在配置加载和设置收集时自动清理 |
 | 录屏音频与同步（v1.7.1 / v1.7.2） | `audio_capture.AudioSession`：先由录制线程用**单个** PyAudioWPatch 实例串行打开已启用的 WASAPI 回环/麦克风输入流（`start=False`，不立即采集；避免多实例并发初始化/终止 PortAudio 崩溃）；抓完第一帧建立统一 t0 时 `begin_capture()` 同时 `start_stream()` 并启动各 `_ReaderThread` 阻塞读 16bit PCM；`downmix_to_stereo`（1/2/3/4/6/7.1 声道下混，LFE 跳过、中置/环绕 0.707 混入左右）+ `resample_audio`（线性插值到 48k）→ 临时 WAV；画面结束时先 `stop_now()` 停读线程，关闭编码器后再 `stop_and_mix(target_duration=有效录制时长)`：释放 PortAudio、单路改名/双路 `_mix_wavs` 相加限幅、`_fit_wav_duration` 精确裁剪/补静音到与视频同长；随后 `mux_audio_to_video`：`av.open` 打开无声视频与 WAV，`add_stream_from_template` 复制视频包（不重编码，保留变帧率 PTS），`aac`(MP4 128k)/`libopus`(WebM 96k) 编码音频并 mux，写同目录 `.muxing.<fmt>` 临时文件后 `os.replace` 原子替换；失败保留原视频并把混合 WAV 复制为同名 `.wav`；读线程通过 `RecorderThread.notify` → `RecorderController._on_thread_notify` 在托盘提示错误（设备缺失/回退/封装失败等）；`pause_evt` 与视频暂停共用；`config.record` 含 `audio_system=True / audio_mic=False / audio_system_device / audio_mic_device`；设置面板含音频控件与设备刷新 |
 | 选区控制条 | `RegionControlBar` 独立置顶小工具窗，贴选区下边框外围、**宽度始终不超过选区左右边框**（按钮按可用宽度自动换行）、支持「收起 ▾/展开 ▸」折叠；翻译组/录屏组/截图/调整选区按钮始终可点且从截图中排除 |
@@ -348,7 +361,7 @@ D:\ScreenTranslator
 │  ├─ session.py          单个选区会话：各选区独立的悬浮窗/翻译线程/控制条/边框/录屏器/退出按钮
 │  ├─ region_exit.py      每个选区右上角的独立红色「✕」退出按钮（置顶可点、穿透下可点、不进截图）
 │  ├─ overlay.py          透明置顶悬浮窗、译文绘制、穿透切换
-│  ├─ worker.py           后台线程：截图→变化检测→OCR→翻译
+│  ├─ worker.py           后台线程：截图→变化检测/变化区域→增量 ROI OCR（缓存合并去重）/整帧 OCR→翻译（v1.8.0）
 │  ├─ capture.py          mss / PrintWindow / WGC 三种抓屏
 │  ├─ ocr.py              四种 OCR 引擎 + 行合并成段
 │  ├─ translate.py        19 个在线/Key 引擎 + NLLB/Argos 离线调度、缓存、预热

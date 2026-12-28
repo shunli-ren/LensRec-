@@ -9,7 +9,8 @@
     "tesseract_cmd": "",
     "paddle_lang": "ch",
     "merge_lines": false,
-    "rapid_limit_side_len": 640,
+    "incremental": true,
+    "rapid_limit_side_len": 768,
     "rapid_use_cls": false,
     "max_width": 1024,
     "rapid_threads": 3

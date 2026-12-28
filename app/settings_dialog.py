@@ -248,6 +248,12 @@ class SettingsDialog(QDialog):
         self.chk_merge = QCheckBox("把相邻行合并成段落再翻译（减少翻译条数，更省 CPU/网络）")
         f2.addRow("", self.chk_merge)
 
+        self.chk_incremental = QCheckBox("智能局部识别（只重新识别变化的区域，整屏翻译更快、不闪烁）")
+        self.chk_incremental.setToolTip(
+            "开启后，画面只有局部变化时只对变化区域重新做 OCR，其余文字复用上次结果；\n"
+            "整屏切换/滚动或到达强制刷新时间时自动回退为全屏识别。推荐保持开启。")
+        f2.addRow("", self.chk_incremental)
+
         self.spin_ocr_width = QSpinBox()
         self.spin_ocr_width.setRange(480, 1920)
         self.spin_ocr_width.setSingleStep(64)
@@ -259,7 +265,7 @@ class SettingsDialog(QDialog):
         self.spin_ocr_limit.setRange(600, 1280)
         self.spin_ocr_limit.setSingleStep(32)
         self.spin_ocr_limit.setSuffix(" px")
-        self.spin_ocr_limit.setToolTip("文字检测网络输入长边上限（limit_type=max）；越小越快，默认 640")
+        self.spin_ocr_limit.setToolTip("文字检测网络输入长边上限（limit_type=max）；越小越快，默认 768（整屏小字更全）")
         f2.addRow("OCR 检测长边上限", self.spin_ocr_limit)
 
         self.spin_ocr_threads = QSpinBox()
@@ -268,8 +274,8 @@ class SettingsDialog(QDialog):
         self.spin_ocr_threads.setToolTip("限制 OCR 推理占用 CPU 的线程数，默认 3；电脑卡顿时可降到 2")
         f2.addRow("OCR 运算线程", self.spin_ocr_threads)
 
-        lbl_perf = QLabel("性能提示：OCR 最大宽度/检测长边越小越快；默认 1024 / 640 / 3 线程已兼顾速度与识别率，"
-                          "觉得电脑仍卡可把线程降到 2。")
+        lbl_perf = QLabel("性能提示：建议保持「智能局部识别」开启；整屏小字很多时可把 OCR 最大宽度提到 1280、"
+                          "检测长边提到 960（更清晰但首次全屏识别会慢约 1 秒）。觉得电脑仍卡可把线程降到 2。")
         lbl_perf.setWordWrap(True)
         lbl_perf.setStyleSheet("color:#6C7C90;font-size:11px;")
         f2.addRow("", lbl_perf)
@@ -939,10 +945,12 @@ class SettingsDialog(QDialog):
         self.chk_rec_reveal = QCheckBox("录制完成后在资源管理器中定位该文件")
         f.addRow("", self.chk_rec_reveal)
 
-        note = QLabel("v1.7.2 录屏为进程内自研引擎（不依赖任何外部编码程序）：MP4 使用 H.264、WebM 使用 VP8；"
-                      "视频帧按真实录制时间写入，音频与画面同时起止、音轨精确对齐成片长度，播放不再音画不同步；"
+        note = QLabel("v1.8.0 录屏为进程内自研引擎（不依赖任何外部编码程序）：MP4 使用 H.264、WebM 使用 VP8；"
+                      "抓帧/合成与编码分离——专用编码线程异步写帧，队列满时只丢最旧帧不卡抓帧，多选区同时录制更流畅；"
+                      "水印改为缓存贴片局部叠加，1080p 每帧水印开销从几十毫秒降到约 2 毫秒；"
+                      "视频帧按真实录制时间写入，音频与画面同时起止、音轨精确对齐成片长度，播放不会音画不同步；"
                       "支持预倒计时、暂停/继续（暂停时段不进入成片）、最长时长自动保存、输出分辨率限制、时间/自定义文字水印、"
-                      "鼠标指针、左键波纹与点击自动放大；多选区同时录制时自动分配编码线程并自适应降帧，一路录制不会被另一路卡住；"
+                      "鼠标指针、左键波纹与点击自动放大；按抓帧耗时、编码耗时和队列丢帧综合自适应降帧；"
                       "并可同时录制「系统声音（WASAPI 回环）」和「麦克风」，保存时混音封装进视频（MP4=AAC、WebM=Opus，"
                       "视频画面不重编码，速度快且无损画质）。GIF/WebP 动图不支持音轨，只录画面；所选的声卡设备不可用时会自动"
                       "回退到默认设备或只录画面并给出提示。"
@@ -1169,8 +1177,9 @@ class SettingsDialog(QDialog):
         self._select(self.cmb_ocr, ocr.get("engine", "rapidocr"))
         self.spin_conf.setValue(float(ocr.get("min_confidence", 0.55)))
         self.chk_merge.setChecked(bool(ocr.get("merge_lines", False)))
+        self.chk_incremental.setChecked(bool(ocr.get("incremental", True)))
         self.spin_ocr_width.setValue(int(ocr.get("max_width", 1024) or 1024))
-        self.spin_ocr_limit.setValue(int(ocr.get("rapid_limit_side_len", 640) or 640))
+        self.spin_ocr_limit.setValue(int(ocr.get("rapid_limit_side_len", 768) or 768))
         self.spin_ocr_threads.setValue(int(ocr.get("rapid_threads", 3) or 3))
         self.edit_tess.setText(ocr.get("tesseract_cmd", ""))
 
@@ -1286,6 +1295,7 @@ class SettingsDialog(QDialog):
             "engine": self.cmb_ocr.currentData(),
             "min_confidence": round(self.spin_conf.value(), 2),
             "merge_lines": self.chk_merge.isChecked(),
+            "incremental": self.chk_incremental.isChecked(),
             "max_width": int(self.spin_ocr_width.value()),
             "rapid_limit_side_len": int(self.spin_ocr_limit.value()),
             "rapid_threads": int(self.spin_ocr_threads.value()),
