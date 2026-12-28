@@ -22,7 +22,9 @@ from . import win32util
 from .config import Config
 from .hotkeys import HotkeyManager
 from .logging_setup import get_logger
+from .master_bar import MasterControlBar
 from .overlay import OverlayWindow, logical_geometry, qt_screen_for_monitor
+from .recorder import FORMAT_EXT
 from .recorder_ui import RecorderController
 from .region_bar import RegionControlBar
 from .region_edit import RegionAdjuster
@@ -95,6 +97,17 @@ class AppController(QObject):
         self._active_sid = self._blank.sid
         self.hotkeys = HotkeyManager(self._blank.overlay, app)
 
+        # ---- v1.8.1：悬浮框一键控制（批量控制所有选区 + 逐选区单独控制）----
+        self.master_bar = MasterControlBar()
+        self.master_bar.sig_all_translate.connect(self._master_toggle_translate_all)
+        self.master_bar.sig_all_record.connect(self._master_toggle_record_all)
+        self.master_bar.sig_all_record_pause.connect(self._master_toggle_record_pause_all)
+        self.master_bar.sig_all_screenshot.connect(self._master_screenshot_all)
+        self.master_bar.sig_all_hide.connect(self._master_toggle_hide_all)
+        self.master_bar.sig_all_collapse.connect(self._master_toggle_collapse_all)
+        self.master_bar.sig_region_action.connect(self._master_region_action)
+        self.master_bar.sig_position_changed.connect(self._on_master_moved)
+
         # ---- Tools3000 风格能力：录屏、剪贴板历史、工具箱 ----
         self.clip_store = ClipboardStore(
             max_items=int(cfg.get("toolbox.clipboard_max", 200) or 200))
@@ -119,6 +132,9 @@ class AppController(QObject):
         self._sync_tray_run()
         self._sync_tray_visible()
         self._sync_tray_passthrough()
+        # v1.8.1：启动时按配置显示/隐藏悬浮框一键控制（默认显示）
+        self._refresh_master_bar()
+        self._sync_master_bar_visibility()
 
         self._bind_hotkeys()
         self._follow_timer = QTimer(self)
@@ -273,6 +289,12 @@ class AppController(QObject):
         self.act_show.setChecked(True)
         self.act_show.triggered.connect(lambda checked: self.set_translation_visible(checked))
 
+        # v1.8.1：托盘也可快速显示/隐藏悬浮框一键控制（与 设置 → 悬浮窗 同步）
+        self.act_master_bar = QAction("显示悬浮框一键控制", self)
+        self.act_master_bar.setCheckable(True)
+        self.act_master_bar.setChecked(self._master_bar_enabled())
+        self.act_master_bar.triggered.connect(self._toggle_master_bar_from_tray)
+
         # 翻译源快速切换（19 个引擎，不用每次都开设置面板）
         from .translate import PROVIDERS, provider_items
         self.menu_provider = QMenu("翻译源", self.menu)
@@ -307,6 +329,7 @@ class AppController(QObject):
         self.menu.addSeparator()
         self.menu.addAction(self.act_pass)
         self.menu.addAction(self.act_show)
+        self.menu.addAction(self.act_master_bar)
         self.menu.addMenu(self.menu_provider)
         self.menu.addSeparator()
         self.menu.addAction(self.act_record_region)
@@ -378,6 +401,8 @@ class AppController(QObject):
         sess.running_changed.connect(self._on_session_running_changed)
         sess.visible_changed.connect(self._on_session_visible_changed)
         sess.passthrough_changed.connect(self._on_session_passthrough_changed)
+        sess.region_hidden_changed.connect(
+            lambda sid, hidden, s=sess: self._on_session_region_hidden(s, hidden))
         sess.rect_changed.connect(lambda sid, r, s=sess: self._on_session_rect_changed(s, r))
         sess.stats_updated.connect(lambda sid, d, s=sess: self._on_session_stats(s, d))
         sess.error.connect(lambda msg, s=sess: self._on_session_error(s, msg))
@@ -409,6 +434,7 @@ class AppController(QObject):
         self._sync_record_ui(s.recorder.is_active,
                              s.recorder.phase if s.recorder.is_active else "idle", sess=s)
         self._refresh_tooltip()
+        self._refresh_master_bar()
         return True
 
     def _save_session_state(self, save: bool = True) -> None:
@@ -434,6 +460,7 @@ class AppController(QObject):
         if save:
             self.cfg.save()
         self._update_region_count_ui()
+        self._refresh_master_bar()
 
     def _update_region_count_ui(self) -> None:
         if self._settings is not None:
@@ -524,6 +551,7 @@ class AppController(QObject):
                 self._sync_tray_run()
                 self._sync_tray_visible()
                 self._sync_tray_passthrough()
+                self._refresh_master_bar()
             else:
                 try:
                     s.dispose()
@@ -531,6 +559,7 @@ class AppController(QObject):
                         self._sessions.remove(s)
                 except Exception as exc:  # noqa: BLE001
                     log.debug("清理关闭会话失败: %s", exc)
+                self._refresh_master_bar()
         if still:
             self._closing_sessions = still
             QTimer.singleShot(200, self._maybe_finish_closing)
@@ -541,6 +570,7 @@ class AppController(QObject):
     def _on_session_running_changed(self, sid: str, running: bool) -> None:
         self._sync_tray_run()
         self._refresh_tooltip()
+        self._refresh_master_bar()
 
     def _sync_tray_run(self) -> None:
         regs = self._region_sessions()
@@ -587,6 +617,7 @@ class AppController(QObject):
         self._activate_session(sess.sid)
         self._save_session_state(save=True)
         self._refresh_tooltip()
+        self._refresh_master_bar()
         self._toast(f"{self._session_label(sess)}：选区已更新为 {rect[2]}×{rect[3]}（物理像素）")
 
     def _on_session_stats(self, sess: RegionSession, data: dict) -> None:
@@ -630,6 +661,14 @@ class AppController(QObject):
         if sess is self._primary():
             self._sync_record_ui(active, phase if active else "idle", sess=sess)
         self._refresh_tooltip()
+        self._refresh_master_bar()
+
+    def _on_session_region_hidden(self, sess: RegionSession, hidden: bool) -> None:
+        """v1.8.1：某选区隐藏/显示状态变化（只刷新悬浮框与提示，不影响其他选区）。"""
+        if sess not in self._sessions:
+            return
+        self._refresh_master_bar()
+        self._refresh_tooltip()
 
     def _on_session_collapsed(self, sid: str, collapsed: bool) -> None:
         """v1.6.1：控制条收起/展开只作用于当前选区，不再同步其他选区。
@@ -641,11 +680,330 @@ class AppController(QObject):
         self.cfg.set("display.bar_collapsed", bool(collapsed))
         self.cfg.save()
         s = self._session_by_id(sid)
-        if s is not None and s.has_region and not s.is_window and not s._ui_hidden:
+        if s is not None and s.has_region and not s.is_window and not s._ui_hidden and not s.region_hidden:
             try:
                 s.bar.place(s.rect)
             except Exception:
                 pass
+        self._refresh_master_bar()
+
+    # ------------------------------------------------------------------
+    # v1.8.1：悬浮框一键控制（全局批量 + 逐选区单独控制，互不影响）
+    # ------------------------------------------------------------------
+    def _master_bar_enabled(self) -> bool:
+        return bool(self.cfg.get("display.show_master_bar", True))
+
+    def _master_saved_pos(self) -> Optional[Tuple[int, int]]:
+        pos = self.cfg.get("display.master_pos")
+        if isinstance(pos, (list, tuple)) and len(pos) == 2:
+            try:
+                return int(pos[0]), int(pos[1])
+            except Exception:
+                return None
+        return None
+
+    def _refresh_master_bar(self) -> None:
+        bar = getattr(self, "master_bar", None)
+        if bar is None:
+            return
+        states = []
+        for i, s in enumerate(self._region_sessions(), 1):
+            try:
+                rec = s.recorder
+                active = bool(rec.is_active)
+                phase = str(rec.phase) if active else "idle"
+                paused = bool(rec.paused)
+                rect = tuple(int(v) for v in (s.rect or (0, 0, 0, 0)))
+                states.append({
+                    "sid": s.sid,
+                    "label": f"窗口 #{i}" if s.is_window else f"选区 #{i}",
+                    "size": f"{rect[2]}×{rect[3]}",
+                    "is_window": bool(s.is_window),
+                    "running": bool(s.running),
+                    "rec_active": active,
+                    "rec_phase": phase,
+                    "rec_paused": paused,
+                    "hidden": bool(s.region_hidden),
+                    "collapsed": bool(s.bar.collapsed),
+                    "active": bool(s.sid == self._active_sid),
+                })
+            except Exception as exc:  # noqa: BLE001
+                log.debug("收集选区 %s 悬浮框状态失败: %s", getattr(s, "sid", "?"), exc)
+        try:
+            bar.update_regions(states)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("刷新悬浮框一键控制失败: %s", exc)
+
+    def _sync_master_bar_visibility(self) -> None:
+        """按设置 display.show_master_bar 与当前是否在框选/调整来显示或隐藏悬浮框。"""
+        bar = getattr(self, "master_bar", None)
+        if bar is None:
+            return
+        if (self._quitting or not self._master_bar_enabled()
+                or self._selector_active or self._adjuster is not None):
+            bar.hide_bar()
+        else:
+            bar.show_bar(saved_pos=self._master_saved_pos())
+
+    def set_master_bar_visible(self, visible: bool, save: bool = True, toast: bool = False) -> None:
+        """设置面板 / 托盘 / 代码统一入口：显示或隐藏悬浮框一键控制。"""
+        visible = bool(visible)
+        self.cfg.set("display.show_master_bar", visible)
+        if save:
+            self.cfg.save()
+        act = getattr(self, "act_master_bar", None)
+        if act is not None:
+            act.blockSignals(True)
+            act.setChecked(visible)
+            act.blockSignals(False)
+        if self._settings is not None:
+            try:
+                self._settings.set_master_bar_checked(visible)
+            except Exception:
+                pass
+        self._sync_master_bar_visibility()
+        self._refresh_master_bar()
+        if toast:
+            if visible:
+                self._toast("已显示悬浮框一键控制（可批量控制所有选区，也可单独控制每个选区）")
+            else:
+                self._toast("已隐藏悬浮框一键控制（可在 设置 → 悬浮窗 或托盘菜单重新显示）")
+
+    def _toggle_master_bar_from_tray(self, checked: bool) -> None:
+        self.set_master_bar_visible(bool(checked), save=True, toast=True)
+
+    def _on_master_moved(self, x: int, y: int) -> None:
+        try:
+            self.cfg.set("display.master_pos", [int(x), int(y)])
+            self.cfg.save()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("保存悬浮框位置失败: %s", exc)
+
+    def _master_toggle_translate_all(self) -> None:
+        regs = self._region_sessions()
+        if not regs:
+            self._toast("当前没有选区：按 Ctrl+Shift+R 框选，或在设置 → 多区域一键开启")
+            return
+        any_running = any(s.running for s in regs)
+        new_state = not any_running
+        for s in regs:
+            s.set_running(new_state)
+        self._sync_tray_run()
+        self._refresh_master_bar()
+        self._toast(f"已{'开始' if new_state else '暂停'} {len(regs)} 个选区的翻译（各自独立，互不影响）")
+
+    def _master_start_all_records(self, regs: List[RegionSession]) -> None:
+        """一键开始所有选区录制：只询问一次保存文件夹，每个选区分别生成独立文件。"""
+        from datetime import datetime
+        rc = self.cfg.get("record", {}) or {}
+        ask = bool(rc.get("ask_save_path", True))
+        out_dir = regs[0].recorder.output_dir()
+        if ask:
+            try:
+                d = QFileDialog.getExistingDirectory(
+                    None, "选择全部选区录像的保存文件夹（取消则不开始录制）", out_dir)
+            except Exception as exc:  # noqa: BLE001
+                self._on_error(f"选择录像保存文件夹失败：{exc}")
+                return
+            if not d:
+                self._toast("已取消全部录制")
+                return
+            out_dir = os.path.abspath(d)
+            try:
+                os.makedirs(out_dir, exist_ok=True)
+                self.cfg.set("record.last_dir", out_dir)
+                self.cfg.set("record.output_dir", out_dir)
+                self.cfg.save()
+                self._sync_all_dir_tooltips()
+            except Exception:
+                pass
+        else:
+            out_dir = os.path.abspath(out_dir)
+        fmt = str(rc.get("format", "mp4") or "mp4").lower()
+        if fmt not in FORMAT_EXT:
+            fmt = "mp4"
+        ext = "." + FORMAT_EXT.get(fmt, "mp4")
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            self._on_error(f"无法创建录像保存文件夹：{exc}")
+            return
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        started = 0
+        failed = 0
+        for i, s in enumerate(regs, 1):
+            if s.closed or not s.has_region or s.recorder.is_active:
+                continue
+            base = f"rec_{stamp}_r{i}"
+            path = os.path.join(out_dir, base + ext)
+            k = 1
+            while os.path.exists(path):
+                path = os.path.join(out_dir, f"{base}_{k}{ext}")
+                k += 1
+            try:
+                if s.recorder.start(tuple(s.rect), out_path=path):
+                    started += 1
+                else:
+                    failed += 1
+            except Exception as exc:  # noqa: BLE001
+                failed += 1
+                log.warning("%s 一键录制启动失败: %s", self._session_label(s), exc)
+        self._refresh_master_bar()
+        if started:
+            extra = f"，{failed} 个启动失败" if failed else ""
+            self._toast(f"已开始 {started} 个选区的录制{extra}（独立保存到 {out_dir}）")
+        elif failed:
+            self._on_error(f"全部选区录制启动失败（{failed} 个），请查看日志")
+
+    def _master_toggle_record_all(self) -> None:
+        regs = self._region_sessions()
+        if not regs:
+            self._toast("当前没有选区：按 Ctrl+Shift+R 框选，或在设置 → 多区域一键开启")
+            return
+        active = [s for s in regs if s.recorder.is_active]
+        if active:
+            stopped = 0
+            for s in active:
+                if s.recorder.phase == "saving":
+                    continue
+                try:
+                    s.recorder.stop()
+                    stopped += 1
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("%s 停止录制失败: %s", self._session_label(s), exc)
+            self._refresh_master_bar()
+            if stopped:
+                self._toast(f"正在分别停止并保存 {stopped} 个选区的录制（互不影响）")
+            else:
+                self._toast("选区的录制正在保存中，请稍候…")
+            return
+        self._master_start_all_records(regs)
+
+    def _master_toggle_record_pause_all(self) -> None:
+        regs = self._region_sessions()
+        if not regs:
+            return
+        active = [s for s in regs if s.recorder.is_active]
+        pausable = [s for s in active if s.recorder.phase in ("recording", "paused")]
+        if not pausable:
+            self._toast("当前没有可暂停的录制（倒计时 / 保存中的选区不可暂停）")
+            self._refresh_master_bar()
+            return
+        any_recording = any(s.recorder.phase == "recording" for s in pausable)
+        changed = 0
+        for s in pausable:
+            ph = s.recorder.phase
+            if any_recording and ph == "recording":
+                if s.recorder.toggle_pause():
+                    changed += 1
+            elif (not any_recording) and ph == "paused":
+                if s.recorder.toggle_pause():
+                    changed += 1
+        self._refresh_master_bar()
+        if changed:
+            self._toast(f"已{'暂停' if any_recording else '继续'} {changed} 个选区的录屏（互不影响）")
+
+    def _master_screenshot_all(self) -> None:
+        regs = self._region_sessions()
+        if not regs:
+            self._toast("当前没有选区：按 Ctrl+Shift+R 框选，或在设置 → 多区域一键开启")
+            return
+        ok = 0
+        failed = 0
+        last_dir = ""
+        for s in regs:
+            if s.closed or not s.has_region or not s.rect:
+                failed += 1
+                continue
+            out_dir = s.recorder.output_dir()
+            last_dir = out_dir
+            path = self.take_region_screenshot(tuple(s.rect), out_dir=out_dir)
+            if path:
+                ok += 1
+            else:
+                failed += 1
+        if ok:
+            extra = f"，{failed} 个失败" if failed else ""
+            self._toast(f"已截图 {ok} 个选区{extra}（PNG 保存到 {last_dir}）")
+        elif failed:
+            self._toast("全部选区截图失败，请查看日志")
+
+    def _master_toggle_hide_all(self) -> None:
+        regs = self._region_sessions()
+        if not regs:
+            self._toast("当前没有选区：按 Ctrl+Shift+R 框选，或在设置 → 多区域一键开启")
+            return
+        any_visible = any(not s.region_hidden for s in regs)
+        target_hidden = any_visible
+        for s in regs:
+            s.set_region_hidden(target_hidden)
+        self._refresh_master_bar()
+        if target_hidden:
+            self._toast(f"已隐藏 {len(regs)} 个选区（后台翻译/录制继续，可在悬浮框单独显示或全部显示）")
+        else:
+            self._toast(f"已显示 {len(regs)} 个选区")
+
+    def _set_session_collapsed_master(self, sess: RegionSession, collapsed: bool,
+                                      save: bool = True) -> None:
+        if sess is None or sess.closed or not sess.has_region or sess.is_window:
+            return
+        collapsed = bool(collapsed)
+        sess.bar_collapsed = collapsed
+        try:
+            sess.bar.set_collapsed(collapsed, emit=False)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("设置 %s 控制条折叠失败: %s", sess.sid, exc)
+        if save:
+            try:
+                self.cfg.set("display.bar_collapsed", collapsed)
+                self.cfg.save()
+            except Exception:
+                pass
+
+    def _master_toggle_collapse_all(self) -> None:
+        regs = [s for s in self._region_sessions() if not s.is_window]
+        if not regs:
+            self._toast("当前没有可收起的框选控制条")
+            return
+        any_expanded = any(not s.bar.collapsed for s in regs)
+        target = any_expanded  # 有展开的 → 全部收起；全部已收起 → 全部展开
+        for s in regs:
+            self._set_session_collapsed_master(s, target, save=False)
+        try:
+            self.cfg.set("display.bar_collapsed", target)
+            self.cfg.save()
+        except Exception:
+            pass
+        self._refresh_master_bar()
+        self._toast(f"已{'收起' if target else '展开'} {len(regs)} 个选区的控制条（互不影响）")
+
+    def _master_region_action(self, sid: str, action: str) -> None:
+        """悬浮框一键控制中某一选区的单独按钮：只影响该选区。"""
+        s = self._session_by_id(sid)
+        if s is None or s.closed or not s.has_region:
+            self._refresh_master_bar()
+            return
+        action = str(action)
+        try:
+            if action == "translate":
+                self._activate_session(s.sid)
+                s.toggle_running()
+            elif action == "record":
+                self._activate_session(s.sid)
+                self._toggle_record_for(s)
+            elif action == "record_pause":
+                if s.recorder.is_active and s.recorder.phase in ("recording", "paused"):
+                    s.recorder.toggle_pause()
+            elif action == "screenshot":
+                self._session_screenshot(s.sid)
+            elif action == "hide":
+                s.toggle_region_hidden()
+            elif action == "collapse":
+                self._set_session_collapsed_master(s, not bool(s.bar.collapsed), save=True)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("悬浮框单独控制 %s 执行 %s 失败", sid, action)
+            self._on_error(f"{self._session_label(s)} 操作失败：{exc}")
+        self._refresh_master_bar()
 
     # ------------------------------------------------------------------
     # 状态控制（全局 / 当前选区）
@@ -753,7 +1111,11 @@ class AppController(QObject):
             self._toast("请先完成或取消当前的「调整选区」")
             return
         self._selector_active = True
-        # 框选期间隐藏所有选区界面，避免遮挡视线（后台线程照常运行，不中断其他选区）
+        # 框选期间隐藏所有选区界面与悬浮框一键控制，避免遮挡视线（后台线程照常运行，不中断其他选区）
+        try:
+            self.master_bar.hide_bar()
+        except Exception:
+            pass
         for s in self._sessions:
             if not s.closed:
                 try:
@@ -787,6 +1149,7 @@ class AppController(QObject):
                 s.set_ui_hidden(False)
             except Exception as exc:  # noqa: BLE001
                 log.debug("恢复选区界面失败: %s", exc)
+        self._sync_master_bar_visibility()
 
     def _on_region_finished(self, rect) -> None:
         # 只有取消才会走到这里（rect=None）；动作由 _on_region_action 处理
@@ -1026,7 +1389,7 @@ class AppController(QObject):
         if not rect:
             self._toast("当前选区没有有效区域，无法截图")
             return
-        path = self.take_region_screenshot(rect)
+        path = self.take_region_screenshot(rect, out_dir=s.recorder.output_dir())
         if path:
             self._toast(f"{self._session_label(s)}：截图已保存：{path}")
 
@@ -1226,8 +1589,8 @@ class AppController(QObject):
     # ------------------------------------------------------------------
     # 截图（保存到与录制相同的文件夹）
     # ------------------------------------------------------------------
-    def take_region_screenshot(self, rect):
-        """截取选区当前画面为 PNG，保存到录像输出目录（与录制文件同一保存位置）。"""
+    def take_region_screenshot(self, rect, out_dir: Optional[str] = None):
+        """截取选区当前画面为 PNG，保存到指定目录（默认录像输出目录，与录制文件同一保存位置）。"""
         try:
             rect = tuple(int(v) for v in rect)
             if len(rect) != 4 or rect[2] < 1 or rect[3] < 1:
@@ -1241,7 +1604,7 @@ class AppController(QObject):
             if frame is None or getattr(frame, "size", 0) == 0:
                 self._on_error("截图失败：无法抓取当前选区画面")
                 return None
-            out_dir = self._primary().recorder.output_dir()
+            out_dir = out_dir or self._primary().recorder.output_dir()
             os.makedirs(out_dir, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             base = os.path.join(out_dir, f"shot_{stamp}")
@@ -1281,6 +1644,10 @@ class AppController(QObject):
             s.set_ui_hidden(True)
         except Exception:
             pass
+        try:
+            self.master_bar.hide_bar()
+        except Exception:
+            pass
         adj = RegionAdjuster()
         adj.accepted.connect(self._on_adjust_accepted)
         adj.cancelled.connect(self._on_adjust_cancelled)
@@ -1294,6 +1661,7 @@ class AppController(QObject):
                 s.set_ui_hidden(False)
             except Exception:
                 pass
+            self._sync_master_bar_visibility()
             self._toast("无法进入选区调整模式")
 
     def _on_adjust_accepted(self, rect) -> None:
@@ -1308,6 +1676,8 @@ class AppController(QObject):
             s._ui_hidden = False
             self._activate_session(s.sid)
             s.update_rect(tuple(int(v) for v in rect))
+        self._sync_master_bar_visibility()
+        self._refresh_master_bar()
 
     def _on_adjust_cancelled(self) -> None:
         s = self._adjust_session
@@ -1322,6 +1692,8 @@ class AppController(QObject):
                 s.set_ui_hidden(False)
             except Exception:
                 pass
+        self._sync_master_bar_visibility()
+        self._refresh_master_bar()
         self._toast("已取消调整选区")
 
     def _ask_record_output(self) -> Optional[str]:
@@ -1810,6 +2182,11 @@ class AppController(QObject):
         except Exception:
             pass
         try:
+            self.master_bar.hide_bar()
+            self.master_bar.close()
+        except Exception:
+            pass
+        try:
             for s in all_sessions:
                 s.bar.hide()
                 s.grips.hide()
@@ -1890,6 +2267,20 @@ class AppController(QObject):
         self._sync_tray_visible()
         self._sync_tray_passthrough()
         self._update_region_count_ui()
+        # v1.8.1：设置 → 悬浮窗「显示悬浮框一键控制」实时生效
+        show_master = self._master_bar_enabled()
+        act_mb = getattr(self, "act_master_bar", None)
+        if act_mb is not None:
+            act_mb.blockSignals(True)
+            act_mb.setChecked(show_master)
+            act_mb.blockSignals(False)
+        self._sync_master_bar_visibility()
+        if self._settings is not None:
+            try:
+                self._settings.set_master_bar_checked(show_master)
+            except Exception:
+                pass
+        self._refresh_master_bar()
         msg = "设置已应用"
         if failed:
             msg += f"（快捷键注册失败：{'、'.join(failed)}，可能被其他软件占用）"
@@ -2014,6 +2405,10 @@ class AppController(QObject):
                 s.refresh_topmost()
             except Exception:
                 pass
+        try:
+            self.master_bar.refresh_topmost()
+        except Exception:
+            pass
 
     def _open_logs(self) -> None:
         from .config import LOG_DIR

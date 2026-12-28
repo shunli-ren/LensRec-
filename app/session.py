@@ -36,6 +36,7 @@ class RegionSession(QObject):
     running_changed = Signal(str, bool)
     visible_changed = Signal(str, bool)
     passthrough_changed = Signal(str, bool)
+    region_hidden_changed = Signal(str, bool)
     rect_changed = Signal(str, object)
     stats_updated = Signal(str, dict)
     record_state_changed = Signal(str, bool, str)
@@ -62,6 +63,8 @@ class RegionSession(QObject):
         self.running = False
         self.closed = False
         self._ui_hidden = False
+        # v1.8.1：逐选区「隐藏选区」状态（隐藏译文/边框/控制条/退出键/录制提示，后台任务继续）
+        self.region_hidden = False
         self._last_stats: dict = {}
         # v1.6.1：每个选区独立的四边框显示状态与控制条折叠状态（互不同步、互不影响）
         self.border_visible = bool(cfg.get("display.show_border", True))
@@ -161,6 +164,11 @@ class RegionSession(QObject):
         self.is_window = False
         self.closed = False
         self._ui_hidden = False
+        self.region_hidden = False
+        try:
+            self.recorder.set_region_hidden(False)
+        except Exception:
+            pass
         self._reset_bar_collapsed()
         default_show_border = bool(self.cfg.get("display.show_border", True))
         self._cfg_show_border_default = default_show_border
@@ -191,6 +199,11 @@ class RegionSession(QObject):
         self.is_window = True
         self.closed = False
         self._ui_hidden = False
+        self.region_hidden = False
+        try:
+            self.recorder.set_region_hidden(False)
+        except Exception:
+            pass
         self._reset_bar_collapsed()
         default_show_border = bool(self.cfg.get("display.show_border", True))
         self._cfg_show_border_default = default_show_border
@@ -219,7 +232,8 @@ class RegionSession(QObject):
             return
         self.rect = rect
         self.worker.configure(self.cfg.data, rect, self.window_hwnd, "window")
-        self.overlay.place(rect)
+        if not self.region_hidden:
+            self.overlay.place(rect)
         self.rect_changed.emit(self.sid, rect)
 
     def set_running(self, running: bool, announce: bool = False) -> None:
@@ -267,6 +281,43 @@ class RegionSession(QObject):
         self.toggle_passthrough()
 
     # ------------------------------------------------------------------
+    # 隐藏选区 / 显示选区（v1.8.1：悬浮框一键控制调用，逐选区独立）
+    # ------------------------------------------------------------------
+    def set_region_hidden(self, hidden: bool) -> None:
+        """隐藏 / 显示当前选区的全部界面（译文、边框、控制条、退出键、录制提示）。
+
+        后台翻译与录制不受影响，也绝不影响其他选区；隐藏后可通过悬浮框一键控制单独恢复。
+        """
+        if self.closed or not self.has_region:
+            return
+        hidden = bool(hidden)
+        if hidden == self.region_hidden:
+            return
+        self.region_hidden = hidden
+        if hidden:
+            for w in (self.overlay, self.bar, self.grips, self.exit_btn):
+                try:
+                    w.hide()
+                except Exception:
+                    pass
+            try:
+                self.recorder.set_region_hidden(True)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("选区 %s 隐藏录制界面失败: %s", self.sid, exc)
+        else:
+            try:
+                self.recorder.set_region_hidden(False)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("选区 %s 恢复录制界面失败: %s", self.sid, exc)
+            if not self._ui_hidden:
+                self.restore_chrome()
+        self.region_hidden_changed.emit(self.sid, hidden)
+
+    def toggle_region_hidden(self) -> None:
+        if not self.closed and self.has_region:
+            self.set_region_hidden(not self.region_hidden)
+
+    # ------------------------------------------------------------------
     # 控制条 / 边框 / 右上角退出按钮 布局
     # ------------------------------------------------------------------
     def set_ui_hidden(self, hidden: bool) -> None:
@@ -282,7 +333,7 @@ class RegionSession(QObject):
             self.restore_chrome()
 
     def restore_chrome(self) -> None:
-        if self.closed or self._ui_hidden or not self.has_region:
+        if self.closed or self._ui_hidden or self.region_hidden or not self.has_region:
             return
         self.overlay.place(self.rect)
         self.overlay.set_passthrough(self.overlay.passthrough)
@@ -335,8 +386,8 @@ class RegionSession(QObject):
         # v1.6.3：只有本选区界面当前确实处于显示状态（overlay 可见）才摆放退出键，
         # 避免 adopt(show=False) 时孤立的 ✕ 先冒出来。
         try:
-            if (visible and not self.closed and not self._ui_hidden and self.has_region
-                    and not self.is_window and self.overlay.isVisible()):
+            if (visible and not self.closed and not self._ui_hidden and not self.region_hidden
+                    and self.has_region and not self.is_window and self.overlay.isVisible()):
                 self.exit_btn.place(self.rect)
             else:
                 self.exit_btn.hide()
@@ -366,8 +417,8 @@ class RegionSession(QObject):
         try:
             if self.grips.dragging:
                 return
-            if (self.closed or self._ui_hidden or not self.has_region or self.is_window
-                    or self.recorder.is_active
+            if (self.closed or self._ui_hidden or self.region_hidden or not self.has_region
+                    or self.is_window or self.recorder.is_active
                     or not bool(self.border_visible)
                     or not self.overlay.isVisible()):
                 self.grips.hide()
@@ -378,7 +429,7 @@ class RegionSession(QObject):
 
     def sync_chrome(self) -> None:
         """按当前状态重新停靠控制条 / 边框手柄 / 退出按钮（位置或显示开关变化时调用）。"""
-        if self.closed or self._ui_hidden or not self.has_region:
+        if self.closed or self._ui_hidden or self.region_hidden or not self.has_region:
             self.bar.hide()
             self.grips.hide()
             self.exit_btn.hide()
@@ -404,8 +455,9 @@ class RegionSession(QObject):
         self.rect = new_rect
         self.worker.configure(self.cfg.data, new_rect, self.window_hwnd,
                               "window" if self.is_window else "region")
-        self.overlay.clear_blocks()
-        self.overlay.place(new_rect)
+        if not self.region_hidden and not self._ui_hidden:
+            self.overlay.clear_blocks()
+            self.overlay.place(new_rect)
         self.sync_chrome()
         if not quiet:
             self.rect_changed.emit(self.sid, new_rect)
@@ -426,7 +478,7 @@ class RegionSession(QObject):
         if self.has_region:
             self.worker.configure(self.cfg.data, self.rect, self.window_hwnd,
                                   "window" if self.is_window else "region")
-            if not self._ui_hidden:
+            if not self._ui_hidden and not self.region_hidden:
                 self.overlay.place(self.rect)
                 self.overlay.set_passthrough(self.overlay.passthrough)
             self.sync_chrome()
@@ -542,6 +594,11 @@ class RegionSession(QObject):
         self.window_hwnd = 0
         self.is_window = False
         self._ui_hidden = False
+        self.region_hidden = False
+        try:
+            self.recorder.set_region_hidden(False)
+        except Exception:
+            pass
         self._last_stats = {}
         self._reset_bar_collapsed()
         try:

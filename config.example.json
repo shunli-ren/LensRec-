@@ -111,6 +111,8 @@
     "outline_color": "#000000",
     "show_border": true,
     "bar_collapsed": false,
+    "show_master_bar": true,
+    "master_pos": null,
     "font_family": "Microsoft YaHei UI",
     "font_scale": 1.0,
     "max_font_px": 40,

@@ -701,6 +701,13 @@ class SettingsDialog(QDialog):
         self.chk_show_border.setToolTip("关闭后翻译区域和录制区域四周不再绘制任何边框，画面更干净；交互模式下的虚线框也一并隐藏")
         f2.addRow("选区边框", self.chk_show_border)
 
+        # v1.8.1：悬浮框一键控制显示 / 隐藏开关
+        self.chk_show_master_bar = QCheckBox("显示悬浮框一键控制（批量控制所有选区的翻译 / 录制 / 截图 / 隐藏选区 / 收起）")
+        self.chk_show_master_bar.setToolTip(
+            "勾选：屏幕上显示「悬浮框一键控制」，可一键控制全部选区，也可逐个选区单独开始/暂停翻译、"
+            "开始/停止录制、暂停录屏、截图、隐藏选区和收起控制条；取消勾选：隐藏悬浮框（之后可在此处或托盘菜单重新显示）")
+        f2.addRow("悬浮框一键控制", self.chk_show_master_bar)
+
         self.cmb_font = QFontComboBox()
         f2.addRow("字体", self.cmb_font)
 
@@ -804,6 +811,14 @@ class SettingsDialog(QDialog):
     def _close_all_regions_clicked(self) -> None:
         self.request_close_all_regions.emit()
         self.hide()
+
+    def set_master_bar_checked(self, checked: bool) -> None:
+        """v1.8.1：托盘菜单切换悬浮框显示状态时，同步设置面板里的复选框（不触发额外信号）。"""
+        if not hasattr(self, "chk_show_master_bar"):
+            return
+        self.chk_show_master_bar.blockSignals(True)
+        self.chk_show_master_bar.setChecked(bool(checked))
+        self.chk_show_master_bar.blockSignals(False)
 
     def set_region_count(self, count: int) -> None:
         try:
@@ -1230,6 +1245,7 @@ class SettingsDialog(QDialog):
         self._update_color_btn()
         self.chk_outline.setChecked(bool(d.get("outline", True)))
         self.chk_show_border.setChecked(bool(d.get("show_border", True)))
+        self.chk_show_master_bar.setChecked(bool(d.get("show_master_bar", True)))
         self.cmb_font.setCurrentFont(QFont(str(d.get("font_family", "Microsoft YaHei UI"))))
         self.spin_font_scale.setValue(float(d.get("font_scale", 1.0)))
         self.spin_max_px.setValue(int(d.get("max_font_px", 40)))
@@ -1368,6 +1384,7 @@ class SettingsDialog(QDialog):
             "text_color": self._text_color,
             "outline": self.chk_outline.isChecked(),
             "show_border": self.chk_show_border.isChecked(),
+            "show_master_bar": self.chk_show_master_bar.isChecked(),
             "font_family": self.cmb_font.currentFont().family(),
             "font_scale": round(self.spin_font_scale.value(), 2),
             "max_font_px": int(self.spin_max_px.value()),

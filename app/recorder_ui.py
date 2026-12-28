@@ -222,6 +222,8 @@ class RecorderController(QObject):
         # v1.6.1：每个选区可单独通过控制条「隐藏/显示边框」控制录制红框是否显示；
         # None 表示沿用配置 display.show_border（设置面板里的全局默认）。
         self._local_border_visible: Optional[bool] = None
+        # v1.8.1：逐选区「隐藏选区」时，录制仍继续但隐藏录制指示条与红框（由悬浮框一键控制恢复）
+        self._region_hidden = False
 
     # ---------- 状态 ----------
     @property
@@ -314,13 +316,15 @@ class RecorderController(QObject):
         self._paused = False
 
         self.indicator.place(rect)
+        if self._region_hidden:
+            self.indicator.hide()
         self.indicator.set_countdown(max(1, int(s.countdown_s)) if s.countdown_s > 0 else 1)
         if s.countdown_s <= 0:
             self.indicator.set_recording()
         show_rec_border = (bool(self.cfg.get("display.show_border", True))
                            if self._local_border_visible is None
                            else bool(self._local_border_visible))
-        if show_rec_border:
+        if show_rec_border and not self._region_hidden:
             self.border.place(rect)
         else:
             self.border.hide()
@@ -335,6 +339,20 @@ class RecorderController(QObject):
         self._local_border_visible = bool(visible)
         self.apply_border_visibility(bool(visible))
 
+    def set_region_hidden(self, hidden: bool) -> None:
+        """v1.8.1：隐藏本选区时同时隐藏录制指示条/红框（录制线程不受影响，继续正常出片）。"""
+        hidden = bool(hidden)
+        self._region_hidden = hidden
+        try:
+            if hidden:
+                self.indicator.hide()
+                self.border.hide()
+            elif self._active and self._last_rect:
+                self.indicator.place(self._last_rect)
+                self.apply_border_visibility()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("切换录制界面隐藏状态失败: %s", exc)
+
     def apply_border_visibility(self, show: Optional[bool] = None) -> None:
         """设置里切换「选区四边框」后实时生效：录制中立即显示/隐藏红色边框。
 
@@ -347,6 +365,9 @@ class RecorderController(QObject):
             else:
                 show = bool(self.cfg.get("display.show_border", True))
         show = bool(show)
+        if self._region_hidden:
+            self.border.hide()
+            return
         if self._active and self._last_rect and show:
             self.border.place(self._last_rect)
         else:

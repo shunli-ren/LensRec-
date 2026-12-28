@@ -11,6 +11,8 @@
 - recorder          自研进程内录屏引擎（v1.8.0：MP4=H.264 / WebM=VP8，异步编码队列、水印贴片缓存、墙钟时间戳音画同步）
 - audio_capture     录屏音频：WASAPI 系统声音回环 + 麦克风采集、混音与 AAC/Opus 封装
 - recorder_ui       录制指示条、录制边框、录制控制器
+- master_bar        悬浮框一键控制（v1.8.1：批量控制所有选区 + 逐选区单独控制翻译/录制/截图/隐藏/收起）
+- session           多选区独立会话（每个选区独立悬浮窗/翻译/录屏/控制条/隐藏状态）
 - snapshot          截图翻译成图（1:1 原位译文渲染/预览/钉图）与区域 OCR
 - toolbox           Tools3000 风格工具箱：文本翻译、剪贴板历史
 - settings_dialog   设置面板 / 日志面板
@@ -18,5 +20,5 @@
 - controller        总装配（托盘、线程、事件编排）
 """
 
-__version__ = "1.8.0"
+__version__ = "1.8.1"
 __all__ = ["__version__"]
