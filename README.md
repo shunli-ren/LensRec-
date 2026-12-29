@@ -2,6 +2,25 @@
 
 一个跑在 Windows 上的透明置顶悬浮窗：盖在任意软件窗口上，自动截屏 → OCR 识别文字 → 机器翻译 → 把译文按原位置叠回去。默认**鼠标穿透**，点击、滚动、键盘都直接作用于底层软件；需要操作悬浮窗时按 `Alt+Q` 切到交互模式。
 
+> **v1.8.4（悬浮框一键控制：每个选区行末独立「✕ 退出」键 + 悬浮框交互逻辑优化与缺陷修复）**
+> 1) **逐选区行末退出键**：悬浮框一键控制里每个选区一行的最右端新增独立红色 **「✕ 退出」** 按钮（在「收起」右侧，用可伸缩空白隔开，避免误点），行为与选区右上角 ✕ 完全一致（同一套 `close_session`）：
+>    - 只退出当前这一行的选区，其他选区的翻译/录制/截图/隐藏/收起状态完全不受影响；
+>    - 录制中 / 暂停中 / 倒计时中退出：先停止并保存本选区录像，再异步释放资源退出（不阻塞界面，其他选区录制继续）；
+>    - 录制「保存中」退出：隐藏本选区界面，等保存完成后自动释放；
+>    - 「开始全部录制」错峰队列中退出尚未启动的选区：直接取消它的排队项并退出，其余排队/录制中的选区继续依次启动、各自保存；退出键悬停提示随「待机 / 排队中 / 倒计时中 / 录制中 / 暂停中 / 保存中」实时变化；
+>    - 退出非活动选区、活动选区、隐藏状态选区或最后一个选区（悬浮框回到暂无选区、全局按钮禁用）均只影响对应选区；隐藏边框导致右上角 ✕ 不可见时，也可用悬浮框行末退出键退出。
+>
+>    ![悬浮框一键控制 3 个选区（每行末尾带独立 ✕ 退出键）](docs/screenshot_v184_master_bar.png)
+>
+> 2) **悬浮框一键控制交互优化与修复**：
+>    - 修复「一键录制错峰队列中的选区被退出后，队列里仍残留该选区排队项」的问题：新增 `_remove_master_record_queue_item()` 统一处理队列移除，队列为空时立即停定时器并清理本轮汇总计数；
+>    - 修复「排队中的选区被手动点选区控制条录制 / 按 F9 启动后，队列稍后还会重复处理它且启动数量汇总不准」的问题：手动录制前先把它移出错峰队列；
+>    - 「全部收起」在全部选区均已收起时按钮改为高亮（与「继续全部录屏」「全部显示选区」的高亮逻辑一致），状态更直观；
+>    - 7 个及以上选区时滚动条正常出现，行末「✕ 退出」仍完整落在行内不越界（已用 7 选区实测，行宽 532px、退出键 x=477..531）；
+>    - **修复悬浮框高度/行布局缓存缺陷（真实 exe 实测发现）**：行数减少（逐选区退出）后 `QVBoxLayout` 仍缓存旧行数的高度，导致悬浮框停在旧高度（3 行退出后仍 151px）、新行与退出键被挤到旧的空白区域而点不到；现 `_reflow()` 会先失效并激活 body/根布局、重算高度，并在设置尺寸后立即激活行布局，保证新行与「✕ 退出」键命中区域同步更新。真实 exe 一键开启 3 个选区后依次点击行末退出：悬浮框高度 **151 → 125 → 99 → 97（暂无选区）**，每点一次只退出对应选区，其余选区继续运行；真实回归已覆盖目录版与单文件版。
+>
+> 3) **全功能复查与回归**：新增 `tools/test_v184_master_exit.py`（16 项 PASS：行末退出键布局/行内最右端/不越界、退出隐藏的非活动选区、退出活动选区并自动切换、退出最后一个选区、录制中退出自动保存 MP4 且其他选区不受影响、错峰队列中退出排队项其余继续启动并保存、行内「■ 取消」保持只取消排队、排队项手动 F9/控制条录制移出队列并正常保存 5 个 MP4，以及**每次行数变化后悬浮框高度、行 y 坐标与退出键全局命中区域断言**）；`tools/test_master_bar.py`、`tools/gui_smoke.py`、`tools/test_v183_theme_translate.py`（61 PASS）、`tools/test_tools3000.py --only recorder`、`tools/smoke_test.py` 全 PASS；`tools/test_v182_interactions.py` 全部 35 项断言 PASS（其 teardown 退出码 0xC0000409 为 v1.8.2 基线既有测试脚本现象）。**真实 exe 实测**：目录版与单文件版 18/18 回归均 PASS；并新增真实鼠标注入测试：设置 → 多区域「一键开启 3 个区域」得到 3 行悬浮框（560×151），依次点击行末 ✕ 退出后高度 151→125→99→97，页面日志无 ERROR/Traceback。版本号升至 **v1.8.4**。
+>
 > **v1.8.3（四边框 / 外围控制条文字自定义颜色 + 翻译准确率与多语种识别优化）**
 > 1) **自定义颜色（设置 → 悬浮窗 →「边框与外围文字颜色」）**：新增三个颜色项，点色块打开系统调色板任选颜色、实时显示 `■ #RRGGBB`，也可点「恢复默认颜色」一键还原：
 >    - `display.border_color`（默认 `#5AA0FF`）：翻译/待机选区虚线四边框、边框 8 个拖拽手柄、「✥ 移动」标签、框选/调整选区预览框；
@@ -387,7 +406,7 @@ Tools3000 是 C++20 + Rust 的 28 工具全家桶（NTFS 搜索、QuickLook、�
 | 交互逻辑审查修复（v1.6.3） | 悬浮窗工具栏「隐藏译文 / 显示译文」随状态切换（`OverlayWindow._sync_toolbar_state`）；`RegionSession._on_worker_blocks` / `_on_worker_stats` 仅在会话运行且未关闭时接收译文，暂停后迟到旧帧被丢弃；`RegionControlBar.set_record_state` 折叠重摆位前检查 `isVisible()`，`RegionSession._on_record_changed` 忽略已关闭会话；`ToolboxDialog._swap_langs` 修正 auto 互换并所有打开时 `sync_from_config()`；`SettingsDialog.showEvent/closeEvent` 恢复日志订阅，离线包下载期间禁用全部下载按钮、`_OfflineThread._cancel` 构造即创建；`open_multiple_regions` 检测任一选区录制中时不自动重排；`SnapshotPreviewDialog._save_as` 补扩展名与成功/失败反馈 |
 | 退出键联动与「文件」按钮（v1.6.2） | `RegionSession.set_border_visible` / `restore_chrome` / `sync_chrome` 统一按 `border_visible` 决定 `exit_btn.place(rect)` 还是 `hide()`：隐藏边框时右上角 ✕ 同时隐藏、显示边框时恢复，只影响当前选区；`RegionControlBar.btn_files`（信号 `sig_open_dir`）→ `RegionSession._bar_open_dir` → `RecorderController.open_output_dir()`，调用 `os.startfile(output_dir())` 在资源管理器直接打开录制/截图保存目录（不存在会自动 `makedirs`，提示文案随当前目录更新） |
 | 多开性能（v1.6.0） | 进程内 OCR 引擎池：按「引擎名 + OCR 配置签名」复用，最多 2 份引擎实例并行（`Semaphore(2)` + 空闲队列），其余选区排队等待，避免 6 个选区各建一份 RapidOCR 抢 CPU/内存；翻译缓存 `TranslationCache` 按文件路径在进程内共享同一份内存数据，`save()` 在文件 IO 锁内取最新快照原子写入，`clear()` 对全部选区同时生效 |
-| 悬浮框一键控制（v1.8.1 / v1.8.2） | `app/master_bar.py` 的 `MasterControlBar`：独立置顶透明圆角面板，`WA_ShowWithoutActivating` + `WDA_EXCLUDEFROMCAPTURE`，可拖动（`display.master_pos`）与自身折叠；全局 6 个一键按钮 + 逐选区行动态生成（最多 6 行，超出滚动）。`AppController` 中 `_master_toggle_translate_all / _master_toggle_record_all / _master_start_all_records / _master_toggle_record_pause_all / _master_screenshot_all / _master_toggle_hide_all / _master_toggle_collapse_all / _master_region_action` 编排动作；v1.8.2 起全部录制走错峰队列，排队项显示「■ 取消」可单取消或随「停止全部录制」整队取消；混合状态下全局暂停只暂停正在录制的选区、再点统一继续，全部翻译同理；选区「隐藏选区」由 `RegionSession.set_region_hidden` 统一隐藏译文、四边框、控制条、拖动手柄、右上角退出键，并同步 `RecorderController.set_region_hidden` 隐藏录制指示条与红框，后台线程不中断；每选区收起仍走原有独立 `bar_collapsed`；设置/托盘 `display.show_master_bar` 双向同步，框选/调整选区时临时隐藏并在结束后恢复 |
+| 悬浮框一键控制（v1.8.1 / v1.8.2 / v1.8.4） | `app/master_bar.py` 的 `MasterControlBar`：独立置顶透明圆角面板，`WA_ShowWithoutActivating` + `WDA_EXCLUDEFROMCAPTURE`，可拖动（`display.master_pos`）与自身折叠；全局 6 个一键按钮 + 逐选区行动态生成（每行 7 个键：开始/暂停翻译、● 录制/■ 停止/■ 取消、暂停/继续、截图、隐藏/显示、收起/展开，行末独立 **✕ 退出**（v1.8.4），最多 6 行可见，超出滚动）。`AppController` 中 `_master_toggle_translate_all / _master_toggle_record_all / _master_start_all_records / _master_toggle_record_pause_all / _master_screenshot_all / _master_toggle_hide_all / _master_toggle_collapse_all / _master_region_action` 编排动作；v1.8.2 起全部录制走错峰队列，排队项显示「■ 取消」可单取消或随「停止全部录制」整队取消；v1.8.4 新增 `_remove_master_record_queue_item` 在行末退出、关闭选区、排队项手动录制时统一清理队列；行末退出复用 `close_session`（录制中先收尾保存再异步释放），只影响本选区；`_reflow()` 先失效并激活 body/根/行布局再计算固定尺寸，修复行数减少后悬浮框停在旧高度、新行与退出键命中区域错位的问题；混合状态下全局暂停只暂停正在录制的选区、再点统一继续，全部翻译同理；选区「隐藏选区」由 `RegionSession.set_region_hidden` 统一隐藏译文、四边框、控制条、拖动手柄、右上角退出键，并同步 `RecorderController.set_region_hidden` 隐藏录制指示条与红框，后台线程不中断；每选区收起仍走原有独立 `bar_collapsed`；设置/托盘 `display.show_master_bar` 双向同步，框选/调整选区时临时隐藏并在结束后恢复 |
 | 颜色主题（v1.8.3） | 新增 `app/theme.py`（默认色常量 + `normalize_hex/parse_color/rgba_css`）；`RegionControlBar` 改为动态样式（保持透明背景，按钮/标签/分隔线颜色统一跟随 `bar_text_color`，状态用文字变化+粗体/同色半透明区分）；`OverlayWindow.border_color()`、`BorderGripOverlay.set_theme`（8 个缩放手柄+移动标签+拖动预览）、`RecordBorder.set_color`、`RecordingIndicator.set_theme`、`RecorderController.refresh_theme`、`RegionSelector.set_theme`、`RegionAdjuster.set_border_color` 全部跟随配置；`RegionSession.apply_theme_colors()` 在初始化与 `apply_config` 时同步（不破坏各选区独立的隐藏边框/收起状态），`AppController._apply_theme_to_transient_ui()` 负责框选/调整/设置入口的临时窗口 |
 | 翻译准确率与多语种（v1.8.3） | `translate.py`：`_already_target(text,tgt,src)` 按源语言/文字系统判断目标语言；`_skip_text` 用 Unicode `isalnum/isalpha` 支持俄/阿/泰/越等；`detect_source` 轻量识别 16 语种；Google `sl=auto`（解析 `clients5` 嵌套返回）、MyMemory `autodetect`、Bing `auto-detect`、腾讯 `source.lang=auto` 自动检测透传；`TranslationCache` 键 `v3|provider|src|tgt|text` 按引擎隔离；`TranslationService.translate` 优先自动候选链中已有缓存、同帧去重、`_clean_output` 清理、字面相同失败结果不写缓存并保留兜底；`LLMTranslator` 强化忠实完整/界面语境/保留占位符提示词、`temperature=0.1` 并兼容多种 JSON 返回格式 |
 
@@ -426,8 +445,8 @@ D:\ScreenTranslator
 │  ├─ win32util.py        DPI、窗口样式、枚举、PrintWindow、热键
 │  ├─ config.py           配置读写
 │  └─ logging_setup.py    文件日志 + 界面日志总线
-├─ tools\                 开发自检脚本（冒烟测试 / 真实窗口演示 / 专项回归；含 v1.8.2 `test_v182_interactions.py`、v1.8.3 `test_v183_theme_translate.py`）
-├─ docs\                  截图（含 v1.8.3 自定义颜色设置面板截图 `screenshot_v183_colors.png`）
+├─ tools\                 开发自检脚本（冒烟测试 / 真实窗口演示 / 专项回归；含 v1.8.2 `test_v182_interactions.py`、v1.8.3 `test_v183_theme_translate.py`、v1.8.4 `test_v184_master_exit.py`）
+├─ docs\                  截图（含 v1.8.3 自定义颜色 `screenshot_v183_colors.png`、v1.8.4 悬浮框行末退出键 `screenshot_v184_master_bar.png`）
 ├─ requirements.txt       核心依赖
 ├─ requirements-optional.txt
 ├─ build_exe.ps1          PyInstaller 打包脚本（收集 av + av.libs 的 FFmpeg 运行库、libx264/libvpx 与 pyaudiowpatch，不再打包 imageio-ffmpeg）
@@ -532,6 +551,9 @@ powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
 **Q8.9：为什么有些日文、小语种或中英混排以前不翻译/翻译不准？v1.8.3 改了什么？**
 旧版判断「已经是目标语言」时只看汉字数量，日文（汉字+假名）常常被误判为中文直接跳过，target=en 时还会把法语/德语误判为英文；判断是否符号时也只认拉丁和中日韩字符，纯俄文/阿拉伯文/泰文会被当符号丢掉。v1.8.3 改为按源语言与文字系统判断，新增 16 语种轻量识别，自动模式把 `auto` 透传给 Google/MyMemory/Bing/腾讯等支持自动检测的接口，同时让不同翻译引擎的缓存互相隔离、清理中文间多余空格、避免把失败原文写入缓存；大模型翻译提示词也强化了忠实完整、保留占位符和严格 JSON 输出。实际准确率仍受 OCR 识别质量、所选翻译源和网络影响：免费接口被限流时会自动换源/走兜底，重要场景建议在「翻译服务」里配置大模型 Key 或使用离线 NLLB/Argos。
 
+**Q8.10：怎么单独退出悬浮框里的某一个选区？会不会影响其他选区？（v1.8.4）**
+悬浮框一键控制每个选区那一行的最右端有独立的红色「✕ 退出」键，点它只退出这一行的选区，效果和该选区右上角 ✕ 一样：正在录制/暂停/倒计时的选区会先保存录像再退出，排队等待启动的选区会直接取消排队并退出，其余选区的翻译、录制、截图、隐藏、收起状态都不受影响。如果某个选区隐藏了边框（右上角 ✕ 跟着隐藏）或处于隐藏选区状态，也可以直接点悬浮框里的这一行「✕ 退出」来退出它。
+
 **Q9：日志在哪？**
 `logs\app.log`（自动轮转，保留 3 份）。设置面板最后一页也能实时看。启动加环境变量 `ST_LOG_LEVEL=DEBUG` 可输出每帧耗时。
 
@@ -561,6 +583,7 @@ powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
 | 悬浮框一键控制（v1.8.1） | ✅ | `tools/test_master_bar.py` 36 项 PASS：默认显示/置顶/空状态；一键开启 3 个选区默认暂停且悬浮框出现 3 行；全局开始/暂停翻译；逐选区开始/暂停互不影响；全局与逐选区隐藏/显示；全局与逐选区收起/展开；「开始全部录制」为 3 个选区生成 3 个独立 MP4；全部暂停/继续录屏；录制中隐藏选区只隐藏指示条/红框、录制继续；单独停止 A/B 不影响其余；全部停止；全部截图 3 张、单选区截图 1 张；悬浮框自身折叠/展开；拖动 (12,12)→(102,82) 并持久化 `display.master_pos`；框选/调整选区时悬浮框自动隐藏并在取消后恢复；设置「悬浮框一键控制」复选框与托盘菜单双向同步。`tools/gui_smoke.py` 107 PASS / 0 FAIL、`tools/test_tools3000.py --only recorder` PASS |
 | 一键录制闪退修复 + 全按键交互优化（v1.8.2） | ✅ | 12 选区 + 全部翻译 + 一键录制 + 系统声音复现脚本：修复前 `EXIT=-1073741819` 闪退；修复后 `EXIT=0`，12 个 MP4 全部 H.264+AAC、约 14fps、0 丢帧、音画时长差 0.01~0.07s；性能剖析 12 选区同时录制界面最大延迟 265ms（修复前 1251ms）、成片 14.2fps（修复前 3.4fps）、音画尾差 max 59ms（修复前 467ms）；`tools/test_v182_interactions.py` 35 项 PASS（排队单独取消、排队中停止全部/关闭选区、快速连点开始停止再开始、混合状态暂停继续、全部截图不中断录制、隐藏状态下停止录制/切换翻译、全部收起/展开、全部翻译混合状态、悬浮框折叠/展开）；`tools/test_master_bar.py` 40 项 PASS、`tools/gui_smoke.py` 107 PASS / 0 FAIL、`tools/test_tools3000.py --only recorder` PASS；录制中直接退出程序并行收尾 1.74s、4 个文件均完整带 AAC 音轨音画差 ≤0.04s |
 | 边框与外围文字自定义颜色 + 翻译准确率（v1.8.3） | ✅ | `tools/test_v183_theme_translate.py` 61 项 PASS（配置/设置面板/离屏像素配色/RegionSession+RecorderController 联动/16 语种识别/跳过规则/引擎 auto 透传/LLM 提示词与解析/缓存隔离去重清理兜底）；controller 端到端主题联动脚本 PASS；多语种在线实测日/法/德/俄/越/阿/泰/中→英结果正确；`gui_smoke.py`、`test_master_bar.py`、`test_tools3000.py --only recorder`、`smoke_test.py` 均 PASS；目录版与单文件版 exe 真实运行回归 18/18 PASS，真实 exe 设置面板加载自定义三色 `#00E676 / #FF3366 / #FFD400` 成功（`docs/screenshot_v183_colors.png`） |
+| 悬浮框逐选区行末退出键 + 交互优化（v1.8.4） | ✅ | `tools/test_v184_master_exit.py` 16 项 PASS（行末退出键位置/不越界、退出隐藏非活动/活动/最后一个选区、录制中退出自动保存、错峰队列中退出其余继续启动并保存、手动录制移出队列、**行数变化后悬浮框高度与退出键命中区域同步**）；7 选区滚动布局测试 PASS；`test_master_bar.py`、`gui_smoke.py`、`test_v183_theme_translate.py`（61 PASS）、`test_tools3000.py --only recorder`、`smoke_test.py`、`test_v182_interactions.py`（35 项断言 PASS）全通过；真实 exe 实测：目录版/单文件版 18/18 回归 PASS，设置一键开启 3 选区后真实鼠标依次点击每行 ✕ 退出，悬浮框高度 151→125→99→97（3→2→1→0 个选区）且其余选区不受影响 |
 | 后台 OCR/翻译/录屏，界面不卡 | ✅ | QThread + 信号；OCR 限制 3 线程、OpenCV 单线程（录制线程进程内 PyAV 编码、不启动外部进程）；静态画面零重复重绘；暂停不空转；多路录制自适应降帧 |
 | 启动默认暂停 | ✅ | `start_paused = true` |
 | 日志 / 异常提示 | ✅ | 文件日志 + 设置内日志面板 + 托盘气泡；未捕获异常写日志并弹窗 |
@@ -621,6 +644,9 @@ cd D:\ScreenTranslator
 
 # 10) 颜色主题 + 翻译准确率专项自检（v1.8.3：三色配置/设置面板/离屏配色/会话与录屏联动/16 语种识别/跳过规则/auto 透传/LLM 解析/缓存隔离等 61 项）
 .\.venv\Scripts\python.exe tools\test_v183_theme_translate.py
+
+# 11) 悬浮框逐选区行末退出键专项自检（v1.8.4：行末退出键布局；退出隐藏/活动/最后一个选区；录制中退出自动保存；错峰队列中退出排队项其余继续；手动录制移出队列；行数变化后悬浮框高度/行位置/退出键命中区域同步等 16 项）
+.\.venv\Scripts\python.exe tools\test_v184_master_exit.py
 ```
 
 这些脚本只用于开发验证，不参与打包。运行日志默认写入 `logs\app.log`。

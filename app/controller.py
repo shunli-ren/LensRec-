@@ -827,6 +827,26 @@ class AppController(QObject):
     def _is_master_queued(self, sid: str) -> bool:
         return any(q == sid for q, _p in self._master_record_queue)
 
+    def _remove_master_record_queue_item(self, sid: str) -> bool:
+        """v1.8.4：从一键录制错峰队列中移除指定选区（单独取消 / 退出选区 / 手动另开录共用）。
+
+        只移除这一个选区；若移除后队列为空则停止定时器并清理本轮汇总计数。
+        已经启动录制/保存中的选区不受影响。
+        """
+        if not self._is_master_queued(sid):
+            return False
+        self._master_record_queue = [(q, p) for (q, p) in self._master_record_queue if q != sid]
+        if not self._master_record_queue:
+            try:
+                self._master_record_timer.stop()
+            except Exception:
+                pass
+            self._master_record_started = []
+            self._master_record_failed = 0
+            self._master_record_fps_cap = 0.0
+            self._master_record_out_dir = ""
+        return True
+
     def _cancel_master_record_queue(self, announce: bool = False) -> int:
         """取消尚未启动的一键录制队列（不影响已经启动录制/保存中的选区）。"""
         pending = len(self._master_record_queue)
@@ -1099,16 +1119,7 @@ class AppController(QObject):
             elif action == "record":
                 # v1.8.2：排队待启动的选区点「■ 取消」只移除本选区队列项，其他选区继续启动
                 if self._is_master_queued(s.sid):
-                    self._master_record_queue = [(q, p) for (q, p) in self._master_record_queue if q != s.sid]
-                    if not self._master_record_queue:
-                        try:
-                            self._master_record_timer.stop()
-                        except Exception:
-                            pass
-                        self._master_record_started = []
-                        self._master_record_failed = 0
-                        self._master_record_fps_cap = 0.0
-                        self._master_record_out_dir = ""
+                    self._remove_master_record_queue_item(s.sid)
                     self._refresh_master_bar()
                     self._toast(f"已取消{self._session_label(s)}的录制启动（其他选区不受影响）")
                     return
@@ -1123,6 +1134,10 @@ class AppController(QObject):
                 s.toggle_region_hidden()
             elif action == "collapse":
                 self._set_session_collapsed_master(s, not bool(s.bar.collapsed), save=True)
+            elif action == "exit":
+                # v1.8.4：行末退出键——复用右上角 ✕ 同一套 close_session 逻辑：
+                # 只停止/收尾并退出这一个选区（录制中先保存），其他选区继续运行不受影响
+                self.close_session(s.sid)
         except Exception as exc:  # noqa: BLE001
             log.exception("悬浮框单独控制 %s 执行 %s 失败", sid, action)
             self._on_error(f"{self._session_label(s)} 操作失败：{exc}")
@@ -1401,6 +1416,10 @@ class AppController(QObject):
         return False
 
     def _toggle_record_for(self, sess: RegionSession) -> None:
+        # v1.8.4：若本选区正在「开始全部录制」的错峰队列里等待启动，
+        # 用户手动点本选区录制/F9 时先把本项移出队列，避免队列稍后重复处理或汇总数量不准
+        if self._remove_master_record_queue_item(sess.sid):
+            self._refresh_master_bar()
         if sess.recorder.is_active:
             if sess.recorder.phase == "saving":
                 self._toast("正在保存录制文件，请稍候…")
@@ -2170,6 +2189,10 @@ class AppController(QObject):
         if s is None or s.closed or not s.has_region:
             return
         label = self._session_label(s)
+        # v1.8.4：退出选区时同步移除它在「一键录制」队列中的待启动项，
+        # 避免该 sid 留在队列里导致悬浮框状态/后续汇总提示不准确
+        if self._remove_master_record_queue_item(s.sid):
+            log.info("退出 %s：已移除其一键录制排队项", label)
         was_rec = s.recorder.is_active
         rec_phase = s.recorder.phase if was_rec else "idle"
         # 停止本选区翻译，清空译文

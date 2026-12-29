@@ -3,8 +3,8 @@
 功能：
 - 全选操作：全部开始/暂停翻译、全部开始/停止录制、全部暂停/继续录屏、全部截图、
   全部隐藏/显示选区、全部收起/展开各选区控制条；
-- 逐选区操作：每个选区一行，可单独 翻译 / 录制 / 暂停录屏 / 截图 / 隐藏选区 / 收起控制条，
-  只作用于该选区，绝不影响其他选区；
+- 逐选区操作：每个选区一行，可单独 翻译 / 录制 / 暂停录屏 / 截图 / 隐藏选区 / 收起控制条 /
+  退出选区（v1.8.4，行末独立退出键），只作用于该选区，绝不影响其他选区；
 - 可拖动移动（记住上次位置）、可收起成小条、置顶且 WDA_EXCLUDEFROMCAPTURE（不会录进自己）；
 - 是否显示由设置 → 悬浮窗「显示悬浮框一键控制」控制（display.show_master_bar）。
 """
@@ -59,6 +59,14 @@ _AMBER = (
     "QPushButton:pressed{background:rgba(70,52,18,245);}"
     "QPushButton:disabled{color:#8A806A;background:rgba(46,40,28,150);border:1px solid rgba(84,74,50,130);}"
 )
+# v1.8.4：逐选区行末独立退出键（与右上角 ✕ 行为一致：只退出本选区，不影响其他选区）
+_EXIT = (
+    "QPushButton{background:rgba(92,32,40,225);color:#FFD8DC;border:1px solid rgba(255,122,138,190);"
+    "border-radius:5px;padding:2px 6px;font-family:'Microsoft YaHei UI';font-weight:600;}"
+    "QPushButton:hover{background:rgba(146,42,54,248);border:1px solid #FF9BA8;color:#FFFFFF;}"
+    "QPushButton:pressed{background:rgba(74,24,30,248);}"
+    "QPushButton:disabled{color:#9C7E84;background:rgba(54,34,38,150);border:1px solid rgba(110,74,80,130);}"
+)
 _FOLD = (
     "QPushButton{background:rgba(38,52,68,205);color:#DCEBFF;border:1px solid rgba(86,120,158,165);"
     "border-radius:5px;padding:2px 8px;font-family:'Microsoft YaHei UI';font-weight:600;}"
@@ -86,7 +94,7 @@ class MasterControlBar(QWidget):
     sig_all_screenshot = Signal()
     sig_all_hide = Signal()
     sig_all_collapse = Signal()
-    # 单选区操作：(sid, action) action = translate / record / record_pause / screenshot / hide / collapse
+    # 单选区操作：(sid, action) action = translate / record / record_pause / screenshot / hide / collapse / exit
     sig_region_action = Signal(str, str)
     # 用户拖动结束后的新位置（Qt 逻辑坐标）
     sig_position_changed = Signal(int, int)
@@ -280,19 +288,25 @@ class MasterControlBar(QWidget):
             b_shot = _rb("截图", "只截取本选区画面（保存到录制/截图文件夹）", min_w=36)
             b_hide = _rb("隐藏", "只隐藏 / 显示本选区（译文、边框、控制条；后台任务继续）", min_w=36)
             b_fold = _rb("收起", "只收起 / 展开本选区底部控制条", min_w=36)
+            # v1.8.4：行末独立退出键（只退出本选区；录制中会先收尾保存，其他选区不受影响）
+            b_exit = _rb("✕ 退出", "只退出本选区（不影响其他选区）", _EXIT, min_w=52)
             b_tr.clicked.connect(lambda checked=False, s=sid: self.sig_region_action.emit(s, "translate"))
             b_rec.clicked.connect(lambda checked=False, s=sid: self.sig_region_action.emit(s, "record"))
             b_pause.clicked.connect(lambda checked=False, s=sid: self.sig_region_action.emit(s, "record_pause"))
             b_shot.clicked.connect(lambda checked=False, s=sid: self.sig_region_action.emit(s, "screenshot"))
             b_hide.clicked.connect(lambda checked=False, s=sid: self.sig_region_action.emit(s, "hide"))
             b_fold.clicked.connect(lambda checked=False, s=sid: self.sig_region_action.emit(s, "collapse"))
+            b_exit.clicked.connect(lambda checked=False, s=sid: self.sig_region_action.emit(s, "exit"))
             for b in (b_tr, b_rec, b_pause, b_shot, b_hide, b_fold):
                 rl.addWidget(b)
+            # 可伸缩空白把「退出」推到整行最右端，与其他常规操作键保持距离，避免误点
             rl.addStretch(1)
+            rl.addWidget(b_exit)
             self._rows_layout.addWidget(row)
             self._rows[sid] = {
                 "row": row, "label": lbl, "translate": b_tr, "record": b_rec,
                 "pause": b_pause, "shot": b_shot, "hide": b_hide, "fold": b_fold,
+                "exit": b_exit,
             }
         self._rows_layout.addStretch(1)
         self._apply_scroll_height()
@@ -365,9 +379,12 @@ class MasterControlBar(QWidget):
             self.btn_all_hide.setStyleSheet(_BTN)
         self.btn_all_collapse.setEnabled(bool(collapse_states))
         if collapse_states:
-            self.btn_all_collapse.setText("全部收起" if any_expanded else "全部展开")
+            all_collapsed = not any_expanded
+            self.btn_all_collapse.setText("全部展开" if all_collapsed else "全部收起")
+            self.btn_all_collapse.setStyleSheet(_AMBER if all_collapsed else _BTN)
         else:
             self.btn_all_collapse.setText("全部收起")
+            self.btn_all_collapse.setStyleSheet(_BTN)
 
         # ---- 逐选区按钮 ----
         for st in states:
@@ -458,6 +475,23 @@ class MasterControlBar(QWidget):
                 bf.setStyleSheet(_AMBER if collapsed else _BTN)
                 bf.setToolTip("展开本选区底部控制条（只影响本选区）" if collapsed else "收起本选区底部控制条（只影响本选区）")
 
+            # v1.8.4：行末退出键提示随当前阶段变化，明确只影响本选区
+            be = r.get("exit")
+            if be is not None:
+                be.setEnabled(True)
+                be.setStyleSheet(_EXIT)
+                if queued:
+                    tip_exit = "取消本选区排队录制并退出本选区（不影响其他选区）"
+                elif phase == "countdown":
+                    tip_exit = "取消本选区录制倒计时并退出本选区（不影响其他选区）"
+                elif phase in ("recording", "paused"):
+                    tip_exit = "停止并保存本选区录制后退出本选区（不影响其他选区）"
+                elif phase == "saving":
+                    tip_exit = "等待本选区录制保存完成后退出（不影响其他选区）"
+                else:
+                    tip_exit = "只退出本选区（不影响其他选区）"
+                be.setToolTip(tip_exit)
+
         self._refresh_ui_text()
 
     def _refresh_ui_text(self) -> None:
@@ -515,6 +549,14 @@ class MasterControlBar(QWidget):
         self.setFixedWidth(int(width))
         lay = self.layout()
         if lay is not None:
+            # v1.8.4 修复：行数减少（逐选区退出）后，QVBoxLayout 缓存的 sizeHint /
+            # totalHeightForWidth 仍是旧行数的高度，导致悬浮框不缩小、行控件被挤到旧空白里。
+            # 必须先显式失效并激活子布局（body），再失效并激活根布局，才能拿到新高度。
+            body_lay = self.body.layout()
+            if body_lay is not None:
+                body_lay.invalidate()
+                body_lay.activate()
+            lay.invalidate()
             lay.activate()
             h = -1
             try:
@@ -528,6 +570,11 @@ class MasterControlBar(QWidget):
             h = 40
         h = max(32, h)
         self.setFixedSize(int(width), int(h))
+        # v1.8.4：行重建/行数减少后立即激活行布局，保证新行与行末「✕ 退出」键的命中区域
+        # 同步更新（不必等下一轮事件循环），避免退出后马上再点相邻行时点到旧位置。
+        rows_lay = self._rows_layout
+        rows_lay.invalidate()
+        rows_lay.activate()
         if self._placed and self.isVisible():
             self.move(self._clamp_pos(self.pos()))
 
