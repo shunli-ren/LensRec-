@@ -18,6 +18,7 @@ from typing import Optional, Tuple
 
 from PySide6.QtCore import QObject, Signal
 
+from . import theme
 from .border_grips import BorderGripOverlay
 from .logging_setup import get_logger
 from .overlay import OverlayWindow
@@ -82,6 +83,7 @@ class RegionSession(QObject):
         self.exit_btn = RegionExitButton()
         self.recorder = RecorderController(cfg, self)
         self.recorder.set_local_border_visible(self.border_visible)
+        self.apply_theme_colors()   # v1.8.3：初始化选区边框/外围文字颜色
 
         # 初始统一为鼠标穿透
         self.overlay.set_passthrough(bool(passthrough))
@@ -462,8 +464,20 @@ class RegionSession(QObject):
         if not quiet:
             self.rect_changed.emit(self.sid, new_rect)
 
+    def apply_theme_colors(self) -> None:
+        """v1.8.3：把设置里的选区四边框色 / 录制边框色 / 外围控制条文字色应用到本选区界面。"""
+        border = self.cfg.get("display.border_color", theme.DEFAULT_BORDER_COLOR)
+        bar_text = self.cfg.get("display.bar_text_color", theme.DEFAULT_BAR_TEXT_COLOR)
+        try:
+            self.bar.set_text_color(bar_text)
+            self.grips.set_theme(border, bar_text)
+            self.recorder.refresh_theme()
+            self.overlay.update()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("选区 %s 应用主题色失败: %s", getattr(self, "sid", "?"), exc)
+
     def apply_config(self) -> None:
-        """设置面板应用后：刷新本选区的译文样式、边框开关、录制红框与位置。
+        """设置面板应用后：刷新本选区的译文样式、边框/文字颜色、录制红框与位置。
 
         v1.6.1：
         - 四边框：只有用户在设置里改了全局默认 display.show_border 时，才把所有选区统一成新值；
@@ -475,6 +489,7 @@ class RegionSession(QObject):
             self._cfg_show_border_default = default_show
             self.set_border_visible(default_show)
         self.overlay.update_config(self.cfg.data)
+        self.apply_theme_colors()   # v1.8.3：四边框 / 外围边框文字颜色实时生效
         if self.has_region:
             self.worker.configure(self.cfg.data, self.rect, self.window_hwnd,
                                   "window" if self.is_window else "region")

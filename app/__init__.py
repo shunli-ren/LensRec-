@@ -18,7 +18,8 @@
 - settings_dialog   设置面板 / 日志面板
 - hotkeys           全局快捷键
 - controller        总装配（托盘、线程、事件编排）
+- theme             v1.8.3：四边框 / 录制边框 / 外围控制条文字主题色（设置面板可自定义任意颜色）
 """
 
-__version__ = "1.8.2"
+__version__ = "1.8.3"
 __all__ = ["__version__"]

@@ -16,7 +16,7 @@ from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QGuiApplication, QPaint
                            QPainterPath, QPen)
 from PySide6.QtWidgets import QPushButton, QWidget
 
-from . import win32util
+from . import theme, win32util
 from .logging_setup import get_logger
 
 log = get_logger("overlay")
@@ -393,15 +393,21 @@ class OverlayWindow(QWidget):
         pen.setCapStyle(Qt.PenCapStyle.FlatCap)
         return pen
 
+    def border_color(self) -> QColor:
+        """v1.8.3：选区四边框当前颜色（设置面板可自定义，非法值自动回退默认蓝）。"""
+        return theme.parse_color(self._disp("border_color"), theme.DEFAULT_BORDER_COLOR)
+
     def _paint_region_border(self, p: QPainter) -> None:
         """穿透模式下在翻译选区四边画一圈虚线框（可通过控制条「隐藏边框」或设置显示/隐藏）。"""
-        p.setPen(self._dashed_border_pen(QColor(90, 160, 255, 190), 1.5))
+        color = theme.parse_color(self._disp("border_color"), theme.DEFAULT_BORDER_COLOR, 190)
+        p.setPen(self._dashed_border_pen(color, 1.5))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(self.rect().adjusted(1, 1, -2, -2))
 
     def _paint_interactive_frame(self, p: QPainter) -> None:
         if self._show_border:
-            p.setPen(self._dashed_border_pen(QColor(90, 160, 255, 200), 1.25))
+            color = theme.parse_color(self._disp("border_color"), theme.DEFAULT_BORDER_COLOR, 200)
+            p.setPen(self._dashed_border_pen(color, 1.25))
             p.setBrush(Qt.BrushStyle.NoBrush)  # 关键：否则会用上一块译文的白色画刷填满整窗
             p.drawRect(self.rect().adjusted(1, 1, -2, -2))
         if self._status:

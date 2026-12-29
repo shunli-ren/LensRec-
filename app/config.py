@@ -114,6 +114,10 @@ DEFAULTS = {
         "outline": True,
         "outline_color": "#000000",
         "show_border": True,       # 选区四边框默认开关（新选区默认值；每个选区可用控制条按钮单独切换）
+        # v1.8.3：四边框与外围边框文字颜色（设置面板「悬浮窗 → 边框与外围文字颜色」可改）
+        "border_color": "#5AA0FF",         # 选区四边框（翻译/待机虚线框、拖拽手柄、框选/调整预览）
+        "record_border_color": "#FF5246",  # 录制选区四边框
+        "bar_text_color": "#EAF3FF",       # 选区下边框外围控制条文字（按钮 + 分组标签）+ 录制指示条文字
         "bar_collapsed": False,    # 兼容记录：最近一次控制条折叠值（每个选区独立折叠/展开，互不同步）
         "show_master_bar": True,   # v1.8.1：显示悬浮框一键控制（批量控制所有选区 + 单选区单独控制）
         "master_pos": None,        # v1.8.1：悬浮框一键控制上次拖动后的位置 [x, y]（Qt 逻辑坐标）

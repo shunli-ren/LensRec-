@@ -22,7 +22,7 @@ from PySide6.QtCore import QObject, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 
-from . import win32util
+from . import theme, win32util
 from .logging_setup import get_logger
 from .overlay import qt_screen_for_monitor
 from .qt_widgets import SingleClickButton
@@ -397,8 +397,9 @@ class _AdjustWindow(QWidget):
                 p.fillRect(self._phys_to_local_rect(entry, seg), Qt.GlobalColor.transparent)
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
-        # 边框：逐屏画各自可见段
-        p.setPen(QPen(QColor(80, 170, 255), 2))
+        # 边框：逐屏画各自可见段（跟随设置里的选区边框颜色）
+        border = theme.parse_color(self._owner._border_color, theme.DEFAULT_BORDER_COLOR)
+        p.setPen(QPen(QColor(border), 2))
         p.setBrush(Qt.BrushStyle.NoBrush)
         for entry in self._entries:
             seg = _intersect_rect(self._rect, self._mon_rect(entry))
@@ -414,7 +415,7 @@ class _AdjustWindow(QWidget):
             (L, T + h / 2.0), (R, T + h / 2.0),
             (L, B), (L + w / 2.0, B), (R, B),
         ]
-        p.setPen(QPen(QColor(40, 110, 200), 1.5))
+        p.setPen(QPen(border.darker(135), 1.5))
         p.setBrush(QColor("#EAF4FF"))
         for px, py in pts_phys:
             entry = self._entry_for_phys_point(int(round(px)), int(round(py)))
@@ -444,6 +445,16 @@ class RegionAdjuster(QObject):
     def __init__(self):
         super().__init__()
         self._win: Optional[_AdjustWindow] = None
+        self._border_color = theme.DEFAULT_BORDER_COLOR
+
+    def set_border_color(self, color) -> None:
+        """v1.8.3：选区调整模式的预览边框颜色（跟随设置里的选区边框颜色）。"""
+        self._border_color = theme.normalize_hex(color, theme.DEFAULT_BORDER_COLOR)
+        if self._win is not None:
+            try:
+                self._win.update()
+            except Exception:
+                pass
 
     @property
     def window(self) -> Optional[_AdjustWindow]:

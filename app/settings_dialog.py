@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog,
                                QPushButton, QScrollArea, QSlider, QSpinBox,
                                QTabWidget, QVBoxLayout, QWidget)
 
+from . import theme
 from .audio_capture import list_audio_devices
 from .config import LOG_DIR
 from .logging_setup import log_bus, recent_log_text
@@ -168,6 +169,13 @@ class SettingsDialog(QDialog):
         self._offline_thread: Optional[_OfflineThread] = None
         self._offline_buttons: list = []
         self._log_connected = False
+        # v1.8.3：四边框 / 外围边框文字颜色（可在本面板改任意颜色）
+        self._theme_colors = {
+            "border_color": theme.DEFAULT_BORDER_COLOR,
+            "record_border_color": theme.DEFAULT_RECORD_BORDER_COLOR,
+            "bar_text_color": theme.DEFAULT_BAR_TEXT_COLOR,
+        }
+        self._theme_color_buttons: dict = {}
         self.setWindowTitle("屏幕翻译 · 设置")
         self.setMinimumWidth(640)
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
@@ -722,8 +730,79 @@ class SettingsDialog(QDialog):
         self.spin_min_px.setRange(6, 30)
         f2.addRow("最小字号 (px)", self.spin_min_px)
         v.addWidget(box2)
+
+        # v1.8.3：四边框 + 外围边框文字颜色（任意颜色）
+        box_theme = QGroupBox("边框与外围文字颜色（四边框 + 选区下边框外围控制条文字）")
+        ft = QFormLayout(box_theme)
+        ft.addRow("选区四边框", self._make_theme_color_btn(
+            "border_color", "选择选区四边框颜色",
+            "翻译/待机时的选区虚线四边框、边框拖拽手柄、「✥ 移动」标签以及框选/调整选区预览框"))
+        ft.addRow("录制边框", self._make_theme_color_btn(
+            "record_border_color", "选择录制边框颜色",
+            "录制中的选区四边框（虚线）颜色"))
+        ft.addRow("控制条文字", self._make_theme_color_btn(
+            "bar_text_color", "选择外围控制条文字颜色",
+            "选区下边框外围控制条所有按钮文字、分组标签（翻译/录屏等）、折叠/展开按钮，以及录制指示条文字"))
+        theme_tip = QLabel("点击色块可打开系统颜色选择器，选择任意颜色；应用后立即生效并保存到配置。"
+                           "控制条背景保持透明，状态通过文字变化与粗体区分。")
+        theme_tip.setWordWrap(True)
+        theme_tip.setStyleSheet("color:#6C7C90;font-size:11px;")
+        ft.addRow("", theme_tip)
+        btn_theme_reset = QPushButton("恢复默认颜色")
+        btn_theme_reset.setToolTip("选区四边框 #5AA0FF · 录制边框 #FF5246 · 控制条文字 #EAF3FF")
+        btn_theme_reset.clicked.connect(self._reset_theme_colors)
+        ft.addRow("", btn_theme_reset)
+        v.addWidget(box_theme)
         v.addStretch(1)
         return w
+
+    # ---------- v1.8.3：颜色选择辅助 ----------
+    def _make_theme_color_btn(self, key: str, dialog_title: str, tip: str) -> QPushButton:
+        btn = QPushButton()
+        btn.setMinimumWidth(190)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(tip + "\n点击打开颜色选择器，可自由选择任意颜色")
+        btn.clicked.connect(lambda checked=False, k=key, t=dialog_title: self._pick_theme_color(k, t))
+        self._theme_color_buttons[key] = btn
+        self._refresh_theme_color_btn(key)
+        return btn
+
+    def _refresh_theme_color_btn(self, key: str) -> None:
+        btn = self._theme_color_buttons.get(key)
+        if btn is None:
+            return
+        color = self._theme_colors.get(key, "#FFFFFF")
+        c = QColor(color)
+        lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+        fg = "#111111" if lum >= 150 else "#FFFFFF"
+        btn.setText(f"■ {color}  （点击改色）")
+        btn.setStyleSheet(
+            f"QPushButton{{background:{color};color:{fg};border:1px solid #555;"
+            "padding:4px 10px;border-radius:4px;font-weight:600;}"
+            "QPushButton:hover{border:2px solid #1E6FE0;}"
+            "QPushButton:pressed{border:2px solid #1557B8;}")
+
+    def _pick_theme_color(self, key: str, title: str) -> None:
+        current = self._theme_colors.get(key, "#FFFFFF")
+        c = QColorDialog.getColor(QColor(current), self, title)
+        if not c.isValid():
+            return
+        default = {
+            "border_color": theme.DEFAULT_BORDER_COLOR,
+            "record_border_color": theme.DEFAULT_RECORD_BORDER_COLOR,
+            "bar_text_color": theme.DEFAULT_BAR_TEXT_COLOR,
+        }.get(key, "#FFFFFF")
+        self._theme_colors[key] = theme.normalize_hex(c.name(), default)
+        self._refresh_theme_color_btn(key)
+
+    def _reset_theme_colors(self) -> None:
+        self._theme_colors = {
+            "border_color": theme.DEFAULT_BORDER_COLOR,
+            "record_border_color": theme.DEFAULT_RECORD_BORDER_COLOR,
+            "bar_text_color": theme.DEFAULT_BAR_TEXT_COLOR,
+        }
+        for k in list(self._theme_color_buttons):
+            self._refresh_theme_color_btn(k)
 
     # ---------- 多区域（多开）----------
     def _tab_multi(self) -> QWidget:
@@ -1246,6 +1325,15 @@ class SettingsDialog(QDialog):
         self.chk_outline.setChecked(bool(d.get("outline", True)))
         self.chk_show_border.setChecked(bool(d.get("show_border", True)))
         self.chk_show_master_bar.setChecked(bool(d.get("show_master_bar", True)))
+        self._theme_colors["border_color"] = theme.normalize_hex(
+            d.get("border_color", theme.DEFAULT_BORDER_COLOR), theme.DEFAULT_BORDER_COLOR)
+        self._theme_colors["record_border_color"] = theme.normalize_hex(
+            d.get("record_border_color", theme.DEFAULT_RECORD_BORDER_COLOR),
+            theme.DEFAULT_RECORD_BORDER_COLOR)
+        self._theme_colors["bar_text_color"] = theme.normalize_hex(
+            d.get("bar_text_color", theme.DEFAULT_BAR_TEXT_COLOR), theme.DEFAULT_BAR_TEXT_COLOR)
+        for _k in list(self._theme_color_buttons):
+            self._refresh_theme_color_btn(_k)
         self.cmb_font.setCurrentFont(QFont(str(d.get("font_family", "Microsoft YaHei UI"))))
         self.spin_font_scale.setValue(float(d.get("font_scale", 1.0)))
         self.spin_max_px.setValue(int(d.get("max_font_px", 40)))
@@ -1385,6 +1473,10 @@ class SettingsDialog(QDialog):
             "outline": self.chk_outline.isChecked(),
             "show_border": self.chk_show_border.isChecked(),
             "show_master_bar": self.chk_show_master_bar.isChecked(),
+            "border_color": self._theme_colors.get("border_color", theme.DEFAULT_BORDER_COLOR),
+            "record_border_color": self._theme_colors.get("record_border_color",
+                                                           theme.DEFAULT_RECORD_BORDER_COLOR),
+            "bar_text_color": self._theme_colors.get("bar_text_color", theme.DEFAULT_BAR_TEXT_COLOR),
             "font_family": self.cmb_font.currentFont().family(),
             "font_scale": round(self.spin_font_scale.value(), 2),
             "max_font_px": int(self.spin_max_px.value()),

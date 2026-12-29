@@ -79,17 +79,150 @@ class TranslationError(RuntimeError):
 # ---------------------------------------------------------------------
 # 公共工具
 # ---------------------------------------------------------------------
-def detect_source(texts: List[str]) -> str:
-    """粗略判断源语言：日文假名/韩文谚文优先，其余按 CJK 占比判断中英文。"""
-    joined = re.sub(r"\s", "", "".join(texts))
-    if not joined:
+_RE_HAN = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+_RE_KANA = re.compile(r"[\u3040-\u30ff]")
+_RE_HANGUL = re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")
+_RE_LATIN = re.compile(r"[A-Za-z\u00c0-\u024f]")
+_RE_CYRILLIC = re.compile(r"[\u0400-\u04ff]")
+_RE_ARABIC = re.compile(r"[\u0600-\u06ff]")
+_RE_THAI = re.compile(r"[\u0e00-\u0e7f]")
+_RE_LATIN_WORD = re.compile(r"[a-zA-Z\u00c0-\u024f\u0100-\u017f]+")
+
+# 拉丁语系轻量语言识别（无第三方依赖）：优先靠特征变音符号 + 高频停用词打分。
+# 仅用于需要显式源语言的引擎（MyMemory / NLLB / Argos / 搜狗等）；支持 auto 的引擎直接透传 auto。
+_LATIN_STOPWORDS: Dict[str, set] = {
+    "en": {"the", "and", "is", "are", "was", "were", "of", "to", "in", "for", "with", "on",
+           "not", "this", "that", "it", "you", "we", "they", "be", "or", "as", "at", "from",
+           "by", "an", "have", "has", "will", "can", "please", "error", "file", "open", "save"},
+    "fr": {"le", "la", "les", "des", "une", "un", "est", "dans", "pour", "avec", "sur", "pas",
+           "ce", "cette", "sont", "du", "au", "aux", "et", "que", "qui", "vous", "nous", "il",
+           "elle", "ne", "se", "plus", "mais", "ou", "où", "bonjour", "merci", "être", "avoir"},
+    "de": {"der", "die", "das", "und", "ist", "nicht", "mit", "von", "zu", "den", "ein", "eine",
+           "dem", "des", "sich", "auf", "für", "ich", "sie", "wir", "auch", "aus", "bei",
+           "nach", "werden", "wird", "haben", "hat", "oder", "aber", "danke", "bitte",
+           "wie", "geht", "ihnen", "guten", "morgen", "sehr", "gut", "ja", "nein", "mein",
+           "meine", "noch", "schon", "nur", "jetzt", "hier", "dort", "warum", "was", "wer",
+           "wo", "wann", "dieser", "diese", "dieses", "kann", "können", "müssen", "soll"},
+    "es": {"el", "la", "los", "las", "de", "que", "y", "en", "un", "una", "por", "para", "con",
+           "no", "se", "del", "al", "es", "son", "como", "más", "pero", "este", "esta", "estos",
+           "hola", "gracias", "archivo", "abrir", "guardar"},
+    "pt": {"o", "a", "os", "as", "de", "que", "e", "em", "um", "uma", "para", "com", "não",
+           "nao", "do", "da", "dos", "das", "por", "mais", "como", "se", "é", "são", "este",
+           "esta", "olá", "obrigado", "arquivo", "abrir", "salvar"},
+    "it": {"il", "lo", "la", "gli", "le", "di", "che", "e", "un", "una", "per", "con", "non",
+           "del", "della", "sono", "è", "come", "più", "ma", "questo", "questa", "ciao", "grazie",
+           "file", "apri", "salva"},
+    "nl": {"de", "het", "een", "en", "van", "is", "niet", "op", "te", "dat", "die", "voor",
+           "met", "ik", "je", "hij", "zij", "wij", "zijn", "worden", "naar", "bij", "ook", "maar",
+           "hallo", "bedankt", "bestand", "openen", "opslaan"},
+    "tr": {"ve", "bir", "bu", "için", "ile", "değil", "da", "de", "gibi", "çok", "daha", "ne",
+           "var", "yok", "olan", "olarak", "ben", "sen", "biz", "merhaba", "teşekkürler",
+           "dosya", "aç", "kaydet"},
+    "id": {"dan", "yang", "di", "ke", "dari", "untuk", "dengan", "tidak", "ini", "itu", "saya",
+           "kamu", "kami", "adalah", "akan", "pada", "dalam", "atau", "juga", "bisa", "ada",
+           "halo", "terima", "kasih", "berkas", "buka", "simpan"},
+    "vi": {"và", "là", "của", "có", "không", "được", "cho", "một", "những", "các", "trong",
+           "khi", "với", "này", "đó", "tôi", "bạn", "chúng", "để", "đã", "sẽ", "xin", "chào",
+           "cảm", "ơn", "tệp", "mở", "lưu"},
+}
+# 特征变音符号（出现就加分，权重高于停用词）
+_LATIN_SPECIAL_CHARS: Dict[str, str] = {
+    "fr": "œæçéèêëàâîïôùûÿ",
+    "de": "äöüß",
+    "es": "ñ¿¡áíóú",
+    "pt": "ãõçáéíóúâêôà",
+    "it": "ìòùàèé",
+    "tr": "ğışİçöü",
+    "vi": "ơưạảấầẩẫậđẹẻẽệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ",
+}
+
+
+def _detect_latin_lang(text: str) -> str:
+    """在拉丁字母文本里粗略区分常见语种；无法判断时回退 en（旧行为兼容）。"""
+    low = text.lower()
+    words = _RE_LATIN_WORD.findall(low)
+    if not words:
         return "en"
-    if re.search(r"[\u3040-\u30ff]", joined):
+    scores: Dict[str, float] = {}
+    for lang, stops in _LATIN_STOPWORDS.items():
+        hits = sum(1 for w in words if w in stops)
+        if hits:
+            scores[lang] = scores.get(lang, 0.0) + hits * 2.0
+    for lang, chars in _LATIN_SPECIAL_CHARS.items():
+        hits = sum(1 for ch in text if ch in chars)
+        if hits:
+            scores[lang] = scores.get(lang, 0.0) + min(6.0, hits * 1.5)
+    if not scores:
+        return "en"
+    best = max(scores.items(), key=lambda kv: kv[1])[0]
+    # 没有任何语言得分明显高于英语时，按英语处理（英语界面占绝大多数）
+    if best != "en" and scores.get(best, 0.0) < 2.0:
+        return "en"
+    return best
+
+
+def detect_source(texts: List[str]) -> str:
+    """判断源语言（v1.8.3 增强）。
+
+    优先按文字系统识别：假名→日语、谚文→韩语、汉字→中文、西里尔→俄语、阿拉伯→阿拉伯语、泰文→泰语；
+    拉丁字母再按变音符号+停用词粗略区分英/法/德/西/葡/意/荷/土/印尼/越南语。
+    支持自动检测的引擎（Google/MyMemory/Bing 等）不再依赖这里的结果，直接透传 auto，避免误判语种。
+    """
+    sample = "\n".join(str(t or "") for t in texts)[:4000]
+    compact = re.sub(r"\s+", "", sample)
+    if not compact:
+        return "en"
+    han = len(_RE_HAN.findall(sample))
+    kana = len(_RE_KANA.findall(sample))
+    hangul = len(_RE_HANGUL.findall(sample))
+    latin = len(_RE_LATIN.findall(sample))
+    cyrillic = len(_RE_CYRILLIC.findall(sample))
+    arabic = len(_RE_ARABIC.findall(sample))
+    thai = len(_RE_THAI.findall(sample))
+
+    # 日文：出现假名（平假名/片假名）基本可判定为日语（即使夹杂大量汉字）
+    if kana >= 1 and (kana + han) >= 2:
         return "ja"
-    if re.search(r"[\uac00-\ud7af]", joined):
+    # 韩文：谚文为主
+    if hangul >= 2 and hangul >= han * 0.5:
         return "ko"
-    cjk = len(re.findall(f"[{CJK_CHARS}]", joined))
-    return "zh-CN" if cjk / max(1, len(joined)) > 0.5 else "en"
+    # 中文：汉字数量达到一定比例（兼容中英混排界面，如 “Open 打开文件”）
+    if han >= 2:
+        cjk_total = han + kana + hangul
+        if han / max(1, cjk_total + latin) >= 0.12:
+            return "zh-CN"
+    if cyrillic >= 2:
+        return "ru"
+    if arabic >= 2:
+        return "ar"
+    if thai >= 2:
+        return "th"
+    if latin >= 1:
+        return _detect_latin_lang(sample)
+    # 仅剩数字/符号时回退英语
+    return "en"
+
+
+def _clean_output(original: str, translated: str, tgt: str) -> str:
+    """译文后处理（v1.8.3）：去首尾空白、反转义 HTML 实体、清理中文/日文标点前后多余空格。"""
+    if translated is None:
+        return original
+    s = str(translated).strip()
+    if not s:
+        return original
+    if "&" in s and ";" in s:
+        try:
+            s = html.unescape(s)
+        except Exception:
+            pass
+    s = re.sub(r"[ \t]+", " ", s)
+    if str(tgt).lower().startswith(("zh", "ja")):
+        # 译文引擎常在汉字/假名之间或中文标点前插入空格，显示在原文位置时显得断裂，这里清理掉
+        s = re.sub(r"(?<=[\u4e00-\u9fff\u3040-\u30ff])\s+(?=[\u4e00-\u9fff\u3040-\u30ff])", "", s)
+        s = re.sub(r"\s+([，。！？；：、）】》」』])", r"\1", s)
+        s = re.sub(r"([，。！？；：、（【《「『])\s+(?=[\u4e00-\u9fff\u3040-\u30ff])", r"\1", s)
+        s = re.sub(r"([（【《「『])\s+", r"\1", s)
+    return s.strip()
 
 
 def _lang(mapping: Dict[str, str], code: str, default: Optional[str] = None) -> str:
@@ -256,6 +389,14 @@ class GoogleFreeTranslator(BaseTranslator):
                     raise TranslationError("谷歌返回格式异常")
                 if len(data) == len(texts) and all(isinstance(x, str) for x in data):
                     return [str(x) for x in data]
+                # v1.8.3：sl=auto 时 clients5 返回 [[译文, 检测语种], ...]（单条时也是嵌套列表）
+                # 旧代码只认扁平字符串，导致单条文本会切到慢速备用接口或把自动检测结果当成错误。
+                if len(data) == len(texts) and all(
+                        isinstance(x, list) and x and isinstance(x[0], str) for x in data):
+                    return [str(x[0]) for x in data]
+                if len(texts) == 1 and data and isinstance(data[0], list) and data[0] \
+                        and isinstance(data[0][0], str):
+                    return [str(data[0][0])]
                 if len(texts) == 1 and all(isinstance(x, str) for x in data):
                     return ["".join(data)]
                 raise TranslationError("谷歌批量结果数量不符")
@@ -279,7 +420,8 @@ class GoogleFreeTranslator(BaseTranslator):
     def translate_batch(self, texts: List[str], src: str, tgt: str) -> List[str]:
         if not texts:
             return []
-        src_code = src if src != "auto" else detect_source(texts)
+        # v1.8.3：自动检测直接透传 auto，由谷歌自行识别语种（比本地猜测更准，非英语拉丁/日文不再被误判）
+        src_code = src or "auto"
         out: List[Optional[str]] = [None] * len(texts)
         chunks = _chunk_encoded(texts, 1800, 5000)
 
@@ -343,8 +485,9 @@ class MyMemoryTranslator(BaseTranslator):
         return html.unescape(str(translated))
 
     def translate_batch(self, texts: List[str], src: str, tgt: str) -> List[str]:
-        src_code = src if src != "auto" else detect_source(texts)
-        if src_code.split("-")[0] == tgt.split("-")[0]:
+        # v1.8.3：MyMemory 支持 autodetect，自动源时交给服务端识别，避免把非英语拉丁文本当成英语
+        src_code = "autodetect" if src == "auto" else src
+        if src_code != "autodetect" and src_code.split("-")[0] == tgt.split("-")[0]:
             return list(texts)
         out: List[Optional[str]] = [None] * len(texts)
         for chunk in _chunk(texts, 420):
@@ -483,8 +626,8 @@ class BingFreeTranslator(BaseTranslator):
             raise TranslationError(f"必应返回格式异常：{str(data)[:80]}") from exc
 
     def translate_batch(self, texts: List[str], src: str, tgt: str) -> List[str]:
-        src_code = src if src != "auto" else detect_source(texts)
-        return [self._one(t, src_code, tgt) for t in texts]
+        # v1.8.3：必应支持 auto-detect（_lang 默认值），自动源直接透传
+        return [self._one(t, src, tgt) for t in texts]
 
 
 # =====================================================================
@@ -583,7 +726,7 @@ class SogouFreeTranslator(BaseTranslator):
                                       "Origin": "https://fanyi.sogou.com"})
 
     def translate_batch(self, texts: List[str], src: str, tgt: str) -> List[str]:
-        src_code = _lang(self.LANGS, src) if src != "auto" else "en"
+        src_code = _lang(self.LANGS, src) if src != "auto" else detect_source(texts)
         tgt_code = _lang(self.LANGS, tgt)
         out = []
         for t in texts:
@@ -620,10 +763,12 @@ class TencentFreeTranslator(BaseTranslator):
     def translate_batch(self, texts: List[str], src: str, tgt: str) -> List[str]:
         out = []
         for t in texts:
+            # v1.8.3：自动检测透传 auto（旧代码把非中英日文本全当成英语）
+            src_lang = "auto" if src == "auto" else src.split("-")[0]
             body = {"header": {"fn": "auto_translation",
                                "client_key": "browser-chrome-126.0.0-Windows_10-1.0.0"},
                     "type": "plain", "model_category": "normal",
-                    "source": {"lang": src.split("-")[0], "text_list": [t]},
+                    "source": {"lang": src_lang, "text_list": [t]},
                     "target": {"lang": tgt.split("-")[0]}}
             r = self._session.post("https://transmart.qq.com/api/imt", json=body,
                                    timeout=(min(2.5, self._timeout), self._timeout))
@@ -1013,30 +1158,66 @@ class LLMTranslator(BaseTranslator):
     def translate_batch(self, texts: List[str], src: str, tgt: str) -> List[str]:
         if not texts:
             return []
-        src_name = LANG_NAMES.get(src, src)
+        src_name = "自动检测（请先自动识别每条文本的源语言）" if src == "auto" \
+            else LANG_NAMES.get(src, src)
         tgt_name = LANG_NAMES.get(tgt, tgt)
+        # v1.8.3：强化「忠实完整 + 语境 + 术语一致 + 占位符保留」要求，减少漏译/概括/乱加解释
         system = (
-            "你是专业的屏幕实时翻译引擎。要求：\n"
-            "1) 只翻译用户给出的每个条目，保持条目数量与顺序完全一致；\n"
-            "2) 保留专业术语、变量名、快捷键、数字与专有名词的准确性；\n"
-            "3) 译文简洁自然，适合叠加在原文位置的狭小空间，不要添加解释；\n"
-            "4) 严格只输出一个 JSON 字符串数组，不要输出任何其他文字。"
+            "你是专业、严谨的屏幕实时翻译引擎。请把用户给出的每个界面文本条目翻译成目标语言，要求：\n"
+            "1) 忠实准确、完整表达原意，不增译、不漏译、不随意概括；结合按钮/菜单/提示/报错/对话等界面语境，"
+            "选择自然、地道的表达；\n"
+            "2) 专业术语使用该领域通用译名，同一批条目中的术语翻译保持一致；\n"
+            "3) 原样保留代码标识符、变量名、文件名、路径、URL、快捷键、数字和占位符（如 {name}、%s、%d、\\n），"
+            "不要翻译或改写它们；\n"
+            "4) 译文简洁，适合叠加在原文位置；不要添加译者注、解释、引号或多余标点；\n"
+            "5) 每个条目独立翻译，输出数组的长度、顺序必须与输入 items 完全一致；\n"
+            "6) source_language 为「自动检测」时，请先自动识别每个条目的源语言再翻译；\n"
+            "7) 严格只输出一个合法 JSON 字符串数组，不要输出 markdown 代码块、编号或任何其他文字。"
         )
         user = json.dumps({"source_language": src_name, "target_language": tgt_name,
                            "items": texts}, ensure_ascii=False)
         content = self._chat([{"role": "system", "content": system},
-                              {"role": "user", "content": user}])
-        content = re.sub(r"^```(?:json)?|```$", "", content.strip(), flags=re.MULTILINE).strip()
-        try:
-            arr = json.loads(content)
-        except Exception as exc:  # noqa: BLE001
-            raise TranslationError(f"大模型返回格式无法解析：{content[:120]}") from exc
-        if not isinstance(arr, list):
+                              {"role": "user", "content": user}], temperature=0.1)
+        content = str(content or "").strip()
+        content = re.sub(r"^```(?:json)?\s*", "", content, flags=re.IGNORECASE)
+        content = re.sub(r"\s*```$", "", content)
+        parsed = None
+        candidates = [content]
+        # 兼容模型在数组前后多说了几句话：截取最外层 [ ... ]
+        m = re.search(r"\[[\s\S]*\]", content)
+        if m and m.group(0) != content:
+            candidates.append(m.group(0))
+        for cand in candidates:
+            try:
+                obj = json.loads(cand.strip())
+            except Exception:
+                continue
+            if isinstance(obj, dict):
+                for key in ("translations", "items", "result", "results", "data"):
+                    if isinstance(obj.get(key), list):
+                        obj = obj[key]
+                        break
+            if isinstance(obj, list):
+                parsed = obj
+                break
+        if parsed is None:
+            # 最后兜底：模型按行输出且行数刚好一致时也接受，避免整批失败回退
+            lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+            if len(lines) == len(texts):
+                parsed = lines
+            else:
+                raise TranslationError(f"大模型返回格式无法解析：{content[:120]}")
+        if not isinstance(parsed, list):
             raise TranslationError("大模型返回不是数组")
-        out = []
+        if not parsed and texts:
+            raise TranslationError("大模型返回了空数组")
+        out: List[str] = []
         for i, original in enumerate(texts):
-            val = arr[i] if i < len(arr) else original
-            out.append(str(val) if val is not None else original)
+            val = parsed[i] if i < len(parsed) else original
+            if isinstance(val, (dict, list)):
+                val = original
+            s = "" if val is None else str(val).strip()
+            out.append(s or original)
         return out
 
 
@@ -1200,7 +1381,9 @@ def provider_items() -> List[Tuple[str, str]]:
 
 
 # ---------------------------------------------------------------------
-# 缓存（按 src|tgt|text 存，换引擎也能命中；清空见 TranslationCache.clear）
+# 缓存（v1.8.3 起按 provider|src|tgt|text 存：
+#   换用更高质量的引擎时不会命中旧引擎的旧译文；同一引擎的缓存照常命中，不重复请求 API。
+#   清空见 TranslationCache.clear）
 # ---------------------------------------------------------------------
 class _CacheStore:
     """进程内共享缓存仓库：多个选区共用同一份内存缓存，避免重复请求 API 和互相覆盖文件。"""
@@ -1252,16 +1435,17 @@ class TranslationCache:
             self._store.data = {}
 
     @staticmethod
-    def _key(src: str, tgt: str, text: str) -> str:
-        return hashlib.sha1(f"{src}|{tgt}|{text}".encode("utf-8")).hexdigest()
+    def _key(src: str, tgt: str, text: str, provider: str = "") -> str:
+        # v3：加入 provider，避免旧引擎的低质量译文在用户切换/升级到更好引擎后仍被复用
+        return hashlib.sha1(f"v3|{provider or ''}|{src}|{tgt}|{text}".encode("utf-8")).hexdigest()
 
-    def get(self, src: str, tgt: str, text: str) -> Optional[str]:
+    def get(self, src: str, tgt: str, text: str, provider: str = "") -> Optional[str]:
         if not self.enabled:
             return None
         with self._lock:
-            return self._store.data.get(self._key(src, tgt, text))
+            return self._store.data.get(self._key(src, tgt, text, provider))
 
-    def put(self, src: str, tgt: str, text: str, translated: str) -> None:
+    def put(self, src: str, tgt: str, text: str, translated: str, provider: str = "") -> None:
         if not self.enabled:
             return
         with self._lock:
@@ -1269,7 +1453,7 @@ class TranslationCache:
             if len(data) >= self.max_entries:
                 for k in list(data.keys())[: max(1, self.max_entries // 10)]:
                     data.pop(k, None)
-            data[self._key(src, tgt, text)] = translated
+            data[self._key(src, tgt, text, provider)] = translated
             self._store.dirty = True
 
     def clear(self) -> None:
@@ -1319,16 +1503,57 @@ class TranslationService:
 
     # ---------- 语言/跳过判断 ----------
     @staticmethod
-    def _already_target(text: str, tgt: str) -> bool:
-        """判断这段文字是否已经是目标语言（避免把中文界面再翻成英文、或反过来）。"""
-        compact = re.sub(r"\s", "", text)
+    def _already_target(text: str, tgt: str, src: str = "auto") -> bool:
+        """判断这段文字是否已经是目标语言（v1.8.3 按文字系统 + 源语言判断）。
+
+        旧逻辑只数 CJK 字符数量：target=zh 时任何含 3 个以上汉字的句子都会被跳过，
+        导致日文（汉字+假名）几乎全部不翻译、中英混排整句漏翻；
+        target=en 时任何拉丁文本（法语/德语等）也被误判成英语。
+        现在：
+        - 明确指定源语言时，只有源=目标才跳过（繁简之间除外）；
+        - 自动检测时按文字系统严格判断：日文假名/韩文谚文/中文汉字分别识别，混排时仅当目标文字占主导才跳过。
+        """
+        compact = re.sub(r"\s+", "", text or "")
         if not compact:
             return True
-        cjk = len(re.findall(f"[{CJK_CHARS}]", compact))
-        if tgt.startswith("zh") or tgt in ("ja", "ko"):
-            return cjk >= 3
-        if tgt == "en":
-            return cjk == 0 and bool(re.search("[A-Za-z]", compact))
+        tgt_s = str(tgt or "")
+        tgt_b = tgt_s.split("-")[0].lower()
+        src_s = str(src or "auto")
+        if src_s and src_s != "auto":
+            if src_s == tgt_s:
+                return True
+            if src_s.split("-")[0].lower() == tgt_b and tgt_b != "zh":
+                return True
+            # 繁简转换（zh-CN <-> zh-TW）不算同语言，继续送翻译
+            return False
+
+        han = len(_RE_HAN.findall(compact))
+        kana = len(_RE_KANA.findall(compact))
+        hangul = len(_RE_HANGUL.findall(compact))
+        latin = len(_RE_LATIN.findall(compact))
+        other = (len(_RE_CYRILLIC.findall(compact)) + len(_RE_ARABIC.findall(compact))
+                 + len(_RE_THAI.findall(compact)))
+
+        if tgt_b == "zh":
+            # 夹带假名/谚文/俄文/阿拉伯文/泰文 → 不是中文
+            if kana > 0 or hangul > 0 or other > 0 or han <= 0:
+                return False
+            if latin == 0:
+                return True
+            # 允许“打开 AI 设置”这类少量英文缩写；英文占比高时仍送翻译，避免整句漏翻
+            return (han >= 2 and latin <= max(2, int(han * 0.6))) or (han == 1 and latin <= 1)
+        if tgt_b == "ja":
+            # 日文必须含假名；全汉字短句可能是中文，不跳过
+            return (kana >= 1 and (han + kana) >= 2 and hangul == 0 and other == 0
+                    and latin <= max(4, int((han + kana) * 0.6)))
+        if tgt_b == "ko":
+            return (hangul >= 1 and kana == 0 and other == 0
+                    and latin <= max(4, int(hangul * 0.6)))
+        if tgt_b == "en":
+            # 拉丁字母文本无法可靠区分英语/法语/德语等，自动源时不跳过（避免非英语文本被当英文漏翻）；
+            # 含中文/日文/韩文/俄文等非拉丁文字时必然送翻译。
+            return False
+        # 其他目标语言（fr/de/es/...）自动检测时不凭猜测跳过，交给翻译引擎判断
         return False
 
     @staticmethod
@@ -1339,9 +1564,14 @@ class TranslationService:
             return True
         if re.match(r"^(https?://|www\.|[\w.+-]+@[\w-]+\.[\w.]+$)", t):
             return True
-        if not re.search(r"[0-9A-Za-z\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", t):
+        # v1.8.3：用 Unicode isalnum/isalpha 判断，旧正则只认中日韩+拉丁，
+        # 会把俄语/阿拉伯语/泰语/希腊语等纯外文文本当“纯符号”直接跳过不翻译。
+        if not any(ch.isalnum() for ch in t):
             return True
-        if len(t) <= 2 and not re.search(r"[A-Za-z]{2}|[\u4e00-\u9fff]{2}", t):
+        # 纯数字/编号/版本号/时间等（没有任何字母类字符）也不必翻译
+        if not any(ch.isalpha() for ch in t):
+            return True
+        if len(t) <= 2 and sum(1 for ch in t if ch.isalpha()) < 2:
             return True
         return False
 
@@ -1427,7 +1657,14 @@ class TranslationService:
     # ---------- 主入口 ----------
     def translate(self, texts: List[str], src: Optional[str] = None,
                   tgt: Optional[str] = None) -> List[str]:
-        """返回与输入等长的译文列表；失败的位置保留原文，原因写入 last_error。"""
+        """返回与输入等长的译文列表；失败的位置保留原文，原因写入 last_error。
+
+        v1.8.3 改动：
+        - 源语言判断修正（日文/中英混排不再漏翻）；
+        - 同帧去重（同原文只请求一次，保证译文一致且更快）；
+        - 缓存按引擎隔离（切换更高质量引擎不再复用旧引擎缓存；同引擎照常命中）；
+        - 支持引擎自动检测源语言时透传 auto（Google / MyMemory / Bing 等）。
+        """
         src = src or self._src
         tgt = tgt or self._tgt
         if not texts:
@@ -1438,57 +1675,138 @@ class TranslationService:
         result: List[Optional[str]] = [None] * len(texts)
         pending: List[int] = []
         for i, text in enumerate(texts):
-            if self._skip_text(text) or self._already_target(text, tgt):
+            if self._skip_text(text) or self._already_target(text, tgt, src):
                 result[i] = text
-                continue
-            hit = self.cache.get(src, tgt, text)
-            if hit is not None:
-                result[i] = hit
-                self.stats["hits"] += 1
             else:
                 pending.append(i)
+
+        self.last_provider = ""
+        self.last_fallback = ""
+        self.last_error = ""
+
+        def _finish(translated_map: Dict[int, str], pending_uids: Dict[int, int]) -> List[str]:
+            for idx, uid in pending_uids.items():
+                if result[idx] is None:
+                    result[idx] = translated_map.get(uid, texts[idx])
+            return [r if r is not None else texts[i] for i, r in enumerate(result)]
 
         if not pending:
             return [r if r is not None else texts[i] for i, r in enumerate(result)]
 
-        batch = [texts[i] for i in pending]
+        manual = self.provider_name != "auto"
+        candidates = self._candidates()
+        if not candidates:
+            self.last_error = "没有可用的翻译源（请检查 API Key / 网络 / 离线语言包）"
+            return [r if r is not None else texts[i] for i, r in enumerate(result)]
+
+        # 1) 同一帧内重复原文去重：只请求一次，保证同词同译，也减少请求耗时
+        unique: List[str] = []
+        unique_pos: Dict[str, int] = {}
+        pending_uid: Dict[int, int] = {}
+        for i in pending:
+            t = texts[i]
+            if t not in unique_pos:
+                unique_pos[t] = len(unique)
+                unique.append(t)
+            pending_uid[i] = unique_pos[t]
+
+        translated: Dict[int, str] = {}
+        cache_hits = 0
+
+        # 2) 查缓存：
+        #    - 手动模式只认当前所选引擎自己的缓存，避免旧引擎的低质量译文冒充当前引擎；
+        #    - 自动模式按候选链优先顺序，只取第一个有缓存的引擎的缓存，保证同一帧风格一致。
+        if manual:
+            for ui, t in enumerate(unique):
+                hit = self.cache.get(src, tgt, t, provider=self.provider_name)
+                if hit is not None:
+                    translated[ui] = hit
+                    cache_hits += 1
+            if translated:
+                self.last_provider = self.provider_name
+        else:
+            chosen_tr = None
+            for tr in candidates:
+                hits: Dict[int, str] = {}
+                for ui, t in enumerate(unique):
+                    hit = self.cache.get(src, tgt, t, provider=tr.name)
+                    if hit is not None:
+                        hits[ui] = hit
+                if hits:
+                    chosen_tr = tr
+                    translated.update(hits)
+                    cache_hits += len(hits)
+                    break
+            if chosen_tr is not None:
+                self.last_provider = chosen_tr.name
+        if cache_hits:
+            self.stats["hits"] += cache_hits
+            if self.last_provider:
+                _mark_ok(self.last_provider)
+
+        remaining = [ui for ui in range(len(unique)) if ui not in translated]
+        if not remaining:
+            return _finish(translated, pending_uid)
+
         errors: List[str] = []
-        self.last_provider = ""
-        self.last_fallback = ""
-        for attempt, tr in enumerate(self._candidates()):
-            if attempt >= self._max_attempts:
+        attempts = 0
+        succeeded = False
+        # 3) 依次尝试候选引擎；每个引擎请求前先查自己的缓存（主源失败后兜底缓存可直接复用）
+        for tr in candidates:
+            if not remaining:
+                break
+            miss: List[int] = []
+            for ui in remaining:
+                if ui in translated:
+                    continue
+                hit = self.cache.get(src, tgt, unique[ui], provider=tr.name)
+                if hit is not None:
+                    translated[ui] = hit
+                    self.stats["hits"] += 1
+                    cache_hits += 1
+                else:
+                    miss.append(ui)
+            remaining = [ui for ui in remaining if ui not in translated]
+            if not miss:
+                self.last_provider = tr.name
+                succeeded = True
+                break
+            if attempts >= self._max_attempts:
                 errors.append(f"已达到最多尝试 {self._max_attempts} 个翻译源的上限，其余源跳过")
                 break
+            attempts += 1
             try:
                 self.stats["requests"] += 1
-                translated = tr.translate_batch(batch, src, tgt)
-                if len(translated) != len(batch):
+                batch = [unique[ui] for ui in miss]
+                got = tr.translate_batch(batch, src, tgt)
+                if len(got) != len(batch):
                     raise TranslationError("翻译结果数量与原文不一致")
-                for idx, out in zip(pending, translated):
-                    if not out:
-                        out = texts[idx]
-                    result[idx] = out
-                    self.cache.put(src, tgt, texts[idx], out)
+                for ui, out in zip(miss, got):
+                    original = unique[ui]
+                    clean = _clean_output(original, out, tgt) if out else original
+                    translated[ui] = clean
+                    # 与原文字面相同的结果不写缓存：可能是引擎暂时未翻译/网络返回原文，避免长期锁死
+                    if clean.strip() != original.strip():
+                        self.cache.put(src, tgt, original, clean, provider=tr.name)
+                remaining = [ui for ui in remaining if ui not in translated]
                 _mark_ok(tr.name)
                 self.last_provider = tr.name
                 self._sticky = tr.name
                 self._sticky_until = time.time() + 120
                 self.last_error = ""
-                if errors:
-                    self.last_fallback = errors[0]
-                break
+                self.last_fallback = errors[0] if errors else ""
+                succeeded = True
+                if not remaining:
+                    break
             except Exception as exc:  # noqa: BLE001
                 self.stats["errors"] += 1
                 _mark_fail(tr.name)
                 errors.append(f"{tr.name}: {exc}")
                 log.warning("翻译失败（%s）：%s", tr.name, exc)
-        else:
-            self.last_error = "所有翻译源均失败：" + "；".join(errors[-2:]) if errors else ""
 
-        if self.last_provider:
-            # 有成功源时，把成功源写进状态，便于界面显示
-            pass
-        return [r if r is not None else texts[i] for i, r in enumerate(result)]
+        if remaining and not succeeded:
+            self.last_error = ("所有翻译源均失败：" + "；".join(errors[-2:])) if errors else "翻译失败"
+        return _finish(translated, pending_uid)
 
     def clear_cache(self) -> None:
         self.cache.clear()

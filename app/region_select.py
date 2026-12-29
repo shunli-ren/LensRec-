@@ -25,7 +25,7 @@ from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QHBoxLayout, QPushButton, QWidget
 
-from . import win32util
+from . import theme, win32util
 from .logging_setup import get_logger
 from .overlay import logical_geometry, qt_screen_for, qt_screen_for_monitor
 from .qt_widgets import SingleClickButton
@@ -249,13 +249,14 @@ class _SelectorWindow(QWidget):
                 p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
                 p.fillRect(lr, Qt.GlobalColor.transparent)
                 p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-                p.setPen(QPen(QColor(80, 170, 255), 2))
+                p.setPen(QPen(theme.parse_color(self.selector._border_color,
+                                                theme.DEFAULT_BORDER_COLOR), 2))
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawRect(lr)
                 # 尺寸标签：只画在选区右下角所在的屏幕上，避免跨屏时重复
                 if self._contains_phys_point(shared[0] + shared[2] - 1,
                                              shared[1] + shared[3] - 1):
-                    p.setPen(QColor("#EAF4FF"))
+                    p.setPen(theme.parse_color(self.selector._text_color, theme.DEFAULT_BAR_TEXT_COLOR))
                     f = QFont("Microsoft YaHei UI")
                     f.setPixelSize(13)
                     p.setFont(f)
@@ -271,7 +272,8 @@ class _SelectorWindow(QWidget):
 
         # 十字辅助线：仅正在拖拽的起始窗口绘制
         if self._p0 is not None and self._p1 is not None:
-            p.setPen(QPen(QColor(80, 170, 255, 90), 1, Qt.PenStyle.DotLine))
+            p.setPen(QPen(theme.parse_color(self.selector._border_color,
+                                            theme.DEFAULT_BORDER_COLOR, 90), 1, Qt.PenStyle.DotLine))
             p.drawLine(QPoint(0, self._p1.y()), QPoint(self.width(), self._p1.y()))
             p.drawLine(QPoint(self._p1.x(), 0), QPoint(self._p1.x(), self.height()))
 
@@ -303,6 +305,20 @@ class RegionSelector(QObject):
         self._shared_rect: Optional[Tuple[int, int, int, int]] = None
         self._shared_pending = False
         self.action_bar: Optional[_ActionBar] = None
+        # v1.8.3：框选预览边框/标签颜色（跟随设置里的选区边框颜色与控制条文字颜色）
+        self._border_color = theme.DEFAULT_BORDER_COLOR
+        self._text_color = theme.DEFAULT_BAR_TEXT_COLOR
+
+    def set_theme(self, border_color=None, text_color=None) -> None:
+        if border_color is not None:
+            self._border_color = theme.normalize_hex(border_color, theme.DEFAULT_BORDER_COLOR)
+        if text_color is not None:
+            self._text_color = theme.normalize_hex(text_color, theme.DEFAULT_BAR_TEXT_COLOR)
+        for w in self._windows:
+            try:
+                w.update()
+            except Exception:
+                pass
 
     def _ensure_bar(self) -> _ActionBar:
         if self.action_bar is None:

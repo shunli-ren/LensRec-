@@ -19,7 +19,7 @@ from PySide6.QtCore import QObject, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
-from . import win32util
+from . import theme, win32util
 from .logging_setup import get_logger
 from .overlay import logical_geometry
 
@@ -136,28 +136,35 @@ class _GripWindow(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         # 关键：铺一层 alpha=1 的极淡底色，让分层透明窗口整块都能命中鼠标
         p.fillRect(self.rect(), QColor(0, 0, 0, 1))
+        base = theme.parse_color(self._owner.border_color, theme.DEFAULT_BORDER_COLOR)
         if self._zone in ("nw", "ne", "sw", "se"):
             c = self.rect().center()
-            p.setPen(QPen(QColor(40, 110, 200), 1.5))
+            p.setPen(QPen(base.darker(135), 1.5))
             p.setBrush(QColor("#EAF4FF"))
             p.drawRect(QRectF(c.x() - 4.5, c.y() - 4.5, 9, 9))
         elif self._zone in ("n", "s"):
             w, h = self.width(), self.height()
             bar = QRectF(w / 2 - 14, h / 2 - 2.5, 28, 5)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(80, 170, 255, 220))
+            edge = QColor(base)
+            edge.setAlpha(220)
+            p.setBrush(edge)
             p.drawRoundedRect(bar, 2.5, 2.5)
         elif self._zone in ("w", "e"):
             w, h = self.width(), self.height()
             bar = QRectF(w / 2 - 2.5, h / 2 - 14, 5, 28)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(80, 170, 255, 220))
+            edge = QColor(base)
+            edge.setAlpha(220)
+            p.setBrush(edge)
             p.drawRoundedRect(bar, 2.5, 2.5)
         elif self._zone == "move":
-            p.setPen(QPen(QColor(84, 138, 204, 245), 1))
+            edge = QColor(base)
+            edge.setAlpha(245)
+            p.setPen(QPen(edge, 1))
             p.setBrush(QColor(14, 22, 34, 238))
             p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 6, 6)
-            p.setPen(QColor("#EAF4FF"))
+            p.setPen(theme.parse_color(self._owner.text_color, theme.DEFAULT_BAR_TEXT_COLOR))
             f = QFont("Microsoft YaHei UI")
             f.setPixelSize(11)
             p.setFont(f)
@@ -177,6 +184,13 @@ class _DragPreview(QWidget):
         self._rect: Optional[Tuple[int, int, int, int]] = None
         self._geo: Optional[QRect] = None
         self._excluded = False
+        self._border_color = theme.DEFAULT_BORDER_COLOR
+        self._text_color = theme.DEFAULT_BAR_TEXT_COLOR
+
+    def set_theme(self, border_color, text_color) -> None:
+        self._border_color = theme.normalize_hex(border_color, theme.DEFAULT_BORDER_COLOR)
+        self._text_color = theme.normalize_hex(text_color, theme.DEFAULT_BAR_TEXT_COLOR)
+        self.update()
 
     def _ensure_style(self) -> None:
         try:
@@ -215,9 +229,12 @@ class _DragPreview(QWidget):
                     max(1, self._geo.width()), max(1, self._geo.height()))
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        # 蓝框
-        p.setPen(QPen(QColor(80, 170, 255), 2.5))
-        p.setBrush(QColor(80, 170, 255, 18))
+        base = theme.parse_color(self._border_color, theme.DEFAULT_BORDER_COLOR)
+        # 四边框（跟随设置里的选区边框颜色）
+        p.setPen(QPen(QColor(base), 2.5))
+        fill = QColor(base)
+        fill.setAlpha(18)
+        p.setBrush(fill)
         p.drawRect(lr)
         # 8 个缩放手柄
         hs = 4.5
@@ -226,7 +243,7 @@ class _DragPreview(QWidget):
             (lr.left(), lr.center().y()), (lr.right(), lr.center().y()),
             (lr.left(), lr.bottom()), (lr.center().x(), lr.bottom()), (lr.right(), lr.bottom()),
         ]
-        p.setPen(QPen(QColor(40, 110, 200), 1.5))
+        p.setPen(QPen(base.darker(135), 1.5))
         p.setBrush(QColor("#EAF4FF"))
         for px, py in pts:
             p.drawRect(QRectF(px - hs, py - hs, hs * 2, hs * 2))
@@ -243,10 +260,12 @@ class _DragPreview(QWidget):
             ty = lr.top() + 6
         tx = max(2.0, min(tx, self.width() - tw - 2.0))
         box = QRectF(tx, ty, tw, th)
-        p.setPen(QPen(QColor(70, 116, 168), 1))
+        box_edge = base.darker(115)
+        box_edge.setAlpha(235)
+        p.setPen(QPen(box_edge, 1))
         p.setBrush(QColor(12, 18, 26, 235))
         p.drawRoundedRect(box, 5, 5)
-        p.setPen(QColor("#EAF4FF"))
+        p.setPen(theme.parse_color(self._text_color, theme.DEFAULT_BAR_TEXT_COLOR))
         p.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
 
 
@@ -270,6 +289,22 @@ class BorderGripOverlay(QObject):
         self._cur_rect: Optional[Tuple[int, int, int, int]] = None
         self._bounds_rect: Tuple[int, int, int, int] = win32util.virtual_screen()
         self._grab_widget: Optional[_GripWindow] = None
+        # v1.8.3：边框与「✥ 移动」文字颜色（设置面板可改）
+        self.border_color = theme.DEFAULT_BORDER_COLOR
+        self.text_color = theme.DEFAULT_BAR_TEXT_COLOR
+
+    def set_theme(self, border_color=None, text_color=None) -> None:
+        """更新边框手柄/拖动预览的边框色与文字色（所有颜色实时刷新）。"""
+        if border_color is not None:
+            self.border_color = theme.normalize_hex(border_color, theme.DEFAULT_BORDER_COLOR)
+        if text_color is not None:
+            self.text_color = theme.normalize_hex(text_color, theme.DEFAULT_BAR_TEXT_COLOR)
+        self._preview.set_theme(self.border_color, self.text_color)
+        for g in self._grips.values():
+            try:
+                g.update()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # 状态

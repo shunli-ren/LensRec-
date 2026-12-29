@@ -18,7 +18,7 @@ from PySide6.QtCore import QObject, QRect, QTimer, Qt
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QGuiApplication, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QMenu, QSystemTrayIcon)
 
-from . import win32util
+from . import theme, win32util
 from .config import Config
 from .hotkeys import HotkeyManager
 from .logging_setup import get_logger
@@ -91,6 +91,7 @@ class AppController(QObject):
         self._quit_poll_timer: Optional[QTimer] = None
 
         self.selector = RegionSelector()
+        self._apply_theme_to_transient_ui()
         # 常驻空白会话：未框选时也保证 overlay/worker/recorder 等属性始终可用；首次框选直接复用
         self._blank = RegionSession(cfg, "s0", rect=None, passthrough=True)
         self._sessions.append(self._blank)
@@ -1771,6 +1772,7 @@ class AppController(QObject):
         except Exception:
             pass
         adj = RegionAdjuster()
+        adj.set_border_color(self.cfg.get("display.border_color", theme.DEFAULT_BORDER_COLOR))
         adj.accepted.connect(self._on_adjust_accepted)
         adj.cancelled.connect(self._on_adjust_cancelled)
         self._adjuster = adj
@@ -2399,6 +2401,15 @@ class AppController(QObject):
         self.apply_config()
         self._toast(f"翻译源：{self._provider_names.get(pid, pid)}")
 
+    def _apply_theme_to_transient_ui(self) -> None:
+        """v1.8.3：把主题色同步到框选/调整选区等临时界面（悬浮窗见 RegionSession.apply_theme_colors）。"""
+        border = self.cfg.get("display.border_color", theme.DEFAULT_BORDER_COLOR)
+        bar_text = self.cfg.get("display.bar_text_color", theme.DEFAULT_BAR_TEXT_COLOR)
+        try:
+            self.selector.set_theme(border, bar_text)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("应用选区块主题色失败: %s", exc)
+
     def apply_config(self) -> None:
         for s in list(self._sessions):
             if s.closed:
@@ -2407,6 +2418,7 @@ class AppController(QObject):
                 s.apply_config()
             except Exception as exc:  # noqa: BLE001
                 log.debug("应用配置到选区 %s 失败: %s", s.sid, exc)
+        self._apply_theme_to_transient_ui()
         self.clip_watcher.set_enabled(bool(self.cfg.get("toolbox.clipboard_enabled", True)))
         self.clip_store.set_max_items(int(self.cfg.get("toolbox.clipboard_max", 200) or 200))
         self._sync_all_dir_tooltips()

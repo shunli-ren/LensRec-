@@ -22,73 +22,17 @@ from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout,
                                QWidget)
 
-from . import win32util
+from . import theme, win32util
 from .logging_setup import get_logger
 from .overlay import logical_geometry
 from .qt_widgets import SingleClickButton
 
 log = get_logger("region_bar")
 
-# v1.6.1：控制条所有功能按键改为「透明背景」，仅保留文字颜色区分状态；
-# 鼠标悬停/按下时只出现很淡的半透明高亮，方便确认按钮位置且不遮挡底层软件内容。
-_BTN_STYLE = (
-    "QPushButton{background:transparent;color:#EAF3FF;border:1px solid transparent;"
-    "border-radius:5px;padding:3px 7px;font-family:'Microsoft YaHei UI';font-size:12px;}"
-    "QPushButton:hover{background:rgba(130,180,240,46);border:1px solid rgba(150,200,255,110);}"
-    "QPushButton:pressed{background:rgba(130,180,240,84);}"
-    "QPushButton:disabled{color:#8795A8;border-color:transparent;background:transparent;}"
-)
-_TRANS_RUN_STYLE = (
-    "QPushButton{background:transparent;color:#7DFFC8;border:1px solid transparent;"
-    "border-radius:5px;padding:3px 7px;font-family:'Microsoft YaHei UI';font-size:12px;font-weight:600;}"
-    "QPushButton:hover{background:rgba(72,199,155,48);border:1px solid rgba(90,225,170,130);}"
-    "QPushButton:pressed{background:rgba(72,199,155,88);}"
-)
-_REC_STYLE = (
-    "QPushButton{background:transparent;color:#FFB8AE;border:1px solid transparent;"
-    "border-radius:5px;padding:3px 7px;font-family:'Microsoft YaHei UI';font-size:12px;}"
-    "QPushButton:hover{background:rgba(255,122,107,42);border:1px solid rgba(255,140,125,120);}"
-    "QPushButton:pressed{background:rgba(255,122,107,80);}"
-    "QPushButton:disabled{color:#8A7A78;border-color:transparent;background:transparent;}"
-)
-_REC_STOP_STYLE = (
-    "QPushButton{background:transparent;color:#FF8173;border:1px solid transparent;"
-    "border-radius:5px;padding:3px 7px;font-family:'Microsoft YaHei UI';font-size:12px;font-weight:600;}"
-    "QPushButton:hover{background:rgba(255,90,74,48);border:1px solid rgba(255,120,104,130);}"
-    "QPushButton:pressed{background:rgba(255,90,74,88);}"
-    "QPushButton:disabled{color:#8C7470;border-color:transparent;background:transparent;}"
-)
-_SHOT_STYLE = (
-    "QPushButton{background:transparent;color:#D9E7FF;border:1px solid transparent;"
-    "border-radius:5px;padding:3px 7px;font-family:'Microsoft YaHei UI';font-size:12px;}"
-    "QPushButton:hover{background:rgba(120,160,255,42);border:1px solid rgba(140,180,255,120);}"
-    "QPushButton:pressed{background:rgba(120,160,255,80);}"
-    "QPushButton:disabled{color:#8795A8;border-color:transparent;background:transparent;}"
-)
-_FOLD_STYLE = (
-    "QPushButton{background:transparent;color:#CDE0F5;border:1px solid transparent;"
-    "border-radius:5px;padding:2px 7px;font-family:'Microsoft YaHei UI';font-size:12px;}"
-    "QPushButton:hover{background:rgba(140,190,255,44);border:1px solid rgba(150,200,255,110);color:#FFFFFF;}"
-    "QPushButton:pressed{background:rgba(140,190,255,84);}"
-)
-_FOLD_REC_STYLE = (
-    "QPushButton{background:transparent;color:#FF9184;border:1px solid transparent;"
-    "border-radius:5px;padding:2px 7px;font-family:'Microsoft YaHei UI';font-size:12px;font-weight:600;}"
-    "QPushButton:hover{background:rgba(255,110,95,48);border:1px solid rgba(255,140,125,130);color:#FFFFFF;}"
-    "QPushButton:pressed{background:rgba(255,110,95,88);}"
-)
-_BORDER_ON_STYLE = (
-    "QPushButton{background:transparent;color:#FFE08A;border:1px solid transparent;"
-    "border-radius:5px;padding:3px 7px;font-family:'Microsoft YaHei UI';font-size:12px;}"
-    "QPushButton:hover{background:rgba(255,214,110,44);border:1px solid rgba(255,220,130,120);}"
-    "QPushButton:pressed{background:rgba(255,214,110,82);}"
-)
-_BORDER_OFF_STYLE = (
-    "QPushButton{background:transparent;color:#9FB6CE;border:1px solid transparent;"
-    "border-radius:5px;padding:3px 7px;font-family:'Microsoft YaHei UI';font-size:12px;}"
-    "QPushButton:hover{background:rgba(140,190,255,44);border:1px solid rgba(150,200,255,110);color:#EAF4FF;}"
-    "QPushButton:pressed{background:rgba(140,190,255,82);}"
-)
+# v1.8.3：外围控制条所有文字（按钮 + 分组标签 + 分隔线）颜色统一由
+# display.bar_text_color 控制（设置面板「悬浮窗 → 边框与外围文字颜色」可改）。
+# 按钮仍为透明背景，仅鼠标悬停/按下时出现基于主题色的淡高亮；状态区别用文字与粗体体现。
+_BTN_STYLE = ""   # 兼容旧代码中的符号引用，实际样式由 RegionControlBar._button_style_sheet 动态生成
 
 
 class RegionControlBar(QWidget):
@@ -124,6 +68,11 @@ class RegionControlBar(QWidget):
         self._dir_tip = ""
         self._files_tip = ""
         self._placed_key = None
+        # v1.8.3：外围控制条文字颜色（可在设置面板修改，默认 #EAF3FF）
+        self._text_color = theme.DEFAULT_BAR_TEXT_COLOR
+        self._theme_ready = False
+        self._labels: List[QLabel] = []
+        self._seps: List[QFrame] = []
 
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(8, 4, 8, 4)
@@ -131,13 +80,14 @@ class RegionControlBar(QWidget):
 
         def _group_label(text: str) -> QLabel:
             lbl = QLabel(text, self)
-            lbl.setStyleSheet("color:#8FA8C4;font-family:'Microsoft YaHei UI';font-size:11px;"
-                              "background:transparent;")
+            lbl.setStyleSheet(self._label_style())
+            self._labels.append(lbl)
             return lbl
 
-        def _button(text: str, tip: str, style: str = _BTN_STYLE) -> QPushButton:
+        def _button(text: str, tip: str, style: str = "") -> QPushButton:
+            # style 参数保留兼容旧调用；实际样式由主题色动态生成，保证所有按钮文字颜色一致可改
             b = SingleClickButton(text, self)
-            b.setStyleSheet(style)
+            b.setStyleSheet(self._button_style_sheet())
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setFixedHeight(26)
@@ -147,9 +97,10 @@ class RegionControlBar(QWidget):
         def _sep() -> QFrame:
             s = QFrame(self)
             s.setFrameShape(QFrame.Shape.VLine)
-            s.setStyleSheet("color:#35506E;background:#35506E;max-width:1px;")
+            s.setStyleSheet(self._sep_style())
             s.setFixedWidth(1)
             s.setFixedHeight(16)
+            self._seps.append(s)
             return s
 
         lbl_trans = _group_label("翻译")
@@ -160,12 +111,12 @@ class RegionControlBar(QWidget):
 
         sep1 = _sep()
         lbl_rec = _group_label("录屏")
-        self.btn_record = _button("● 录制", "开始 / 停止录制当前选区（F9）", _REC_STYLE)
+        self.btn_record = _button("● 录制", "开始 / 停止录制当前选区（F9）")
         self.btn_record.clicked.connect(self.sig_toggle_record.emit)
         self.btn_pause = _button("暂停", "暂停 / 继续录制")
         self.btn_pause.setEnabled(False)
         self.btn_pause.clicked.connect(self.sig_toggle_pause.emit)
-        self.btn_shot = _button("截图", "截取当前选区画面（PNG），保存到与录制相同的文件夹", _SHOT_STYLE)
+        self.btn_shot = _button("截图", "截取当前选区画面（PNG），保存到与录制相同的文件夹")
         self.btn_shot.clicked.connect(self.sig_screenshot.emit)
         self.btn_dir = _button("保存位置…", "选择录像/截图保存文件夹；选定后录制与截图都保存到该文件夹")
         self.btn_dir.clicked.connect(self.sig_pick_dir.emit)
@@ -175,11 +126,11 @@ class RegionControlBar(QWidget):
 
         sep2 = _sep()
         # v1.6.1：隐藏/显示当前选区四边框（虚线框与拖拽手柄），只影响本选区
-        self.btn_border = _button("隐藏边框", "隐藏 / 显示当前选区的四边框（虚线框与拖拽手柄）", _BORDER_ON_STYLE)
+        self.btn_border = _button("隐藏边框", "隐藏 / 显示当前选区的四边框（虚线框与拖拽手柄）")
         self.btn_border.clicked.connect(self.sig_toggle_border.emit)
         self.btn_adjust = _button("调整选区", "也可直接在选区边框拖动缩放、拖顶部「移动」标签移动")
         self.btn_adjust.clicked.connect(self.sig_adjust.emit)
-        self.btn_fold = _button("收起 ▾", "折叠控制条，只保留右下角「展开」小按钮", _FOLD_STYLE)
+        self.btn_fold = _button("收起 ▾", "折叠控制条，只保留右下角「展开」小按钮")
         self.btn_fold.clicked.connect(self.toggle_collapsed)
 
         # 顺序即展开时按钮排列顺序（自动换行）
@@ -192,10 +143,86 @@ class RegionControlBar(QWidget):
 
         # 先按展开状态做一次布局（此时还没有选区，仅为了有合理初始尺寸）
         self._apply_layout(520, True)
+        self._theme_ready = True
+
+    # ------------------------------------------------------------------
+    # v1.8.3：主题色（外围边框文字颜色可自定义）
+    # ------------------------------------------------------------------
+    def _theme_qcolor(self) -> QColor:
+        return theme.parse_color(self._text_color, theme.DEFAULT_BAR_TEXT_COLOR)
+
+    def _button_style_sheet(self, bold: bool = False, padding: str = "3px 7px",
+                            radius: int = 5) -> str:
+        """按当前文字颜色生成透明按钮样式：正常/悬停/按下/禁用全部跟随主题色。"""
+        c = self._theme_qcolor()
+        fg = theme.rgba_css(c, 255)
+        hover_bg = theme.rgba_css(c, 44)
+        hover_bd = theme.rgba_css(c, 126)
+        press_bg = theme.rgba_css(c, 86)
+        dis_fg = theme.rgba_css(c, 104)
+        weight = "font-weight:600;" if bold else ""
+        return (
+            f"QPushButton{{background:transparent;color:{fg};border:1px solid transparent;"
+            f"border-radius:{radius}px;padding:{padding};font-family:'Microsoft YaHei UI';"
+            f"font-size:12px;{weight}}}"
+            f"QPushButton:hover{{background:{hover_bg};border:1px solid {hover_bd};}}"
+            f"QPushButton:pressed{{background:{press_bg};}}"
+            f"QPushButton:disabled{{color:{dis_fg};border-color:transparent;background:transparent;}}"
+        )
+
+    def _apply_button_style(self, btn: QPushButton, bold: bool = False) -> None:
+        padding = "2px 7px" if btn is getattr(self, "btn_fold", None) else "3px 7px"
+        btn.setStyleSheet(self._button_style_sheet(bold=bold, padding=padding))
+
+    def _label_style(self) -> str:
+        c = self._theme_qcolor()
+        return (f"color:{theme.rgba_css(c, 200)};font-family:'Microsoft YaHei UI';font-size:11px;"
+                "background:transparent;")
+
+    def _sep_style(self) -> str:
+        c = self._theme_qcolor()
+        rgba = theme.rgba_css(c, 96)
+        return f"color:{rgba};background:{rgba};max-width:1px;"
+
+    def set_text_color(self, color, force: bool = False) -> None:
+        """设置外围控制条文字颜色（按钮文字 + 分组标签 + 分隔线 + 折叠/展开按钮）。"""
+        new = theme.normalize_hex(color, theme.DEFAULT_BAR_TEXT_COLOR)
+        if not force and self._theme_ready and new == self._text_color:
+            return
+        self._text_color = new
+        self._apply_theme_styles()
+        self._theme_ready = True
+        self.update()
+
+    def _apply_theme_styles(self) -> None:
+        c = self._theme_qcolor()
+        # 分组标签与分隔线
+        label_css = (f"color:{theme.rgba_css(c, 200)};font-family:'Microsoft YaHei UI';"
+                     "font-size:11px;background:transparent;")
+        for lbl in getattr(self, "_labels", []):
+            lbl.setStyleSheet(label_css)
+        sep_css = self._sep_style()
+        for sep in getattr(self, "_seps", []):
+            sep.setStyleSheet(sep_css)
+        # 所有按钮：状态用「文字变化 + 粗体」区分，颜色统一跟随主题色
+        if hasattr(self, "btn_translate"):
+            self._apply_button_style(self.btn_translate, bold=self._running)
+            self._apply_button_style(self.btn_visible)
+            self._apply_button_style(self.btn_record, bold=self._rec_active)
+            self._apply_button_style(self.btn_pause, bold=self._rec_paused)
+            self._apply_button_style(self.btn_shot)
+            self._apply_button_style(self.btn_dir)
+            self._apply_button_style(self.btn_files)
+            self._apply_button_style(self.btn_border, bold=self._border_visible)
+            self._apply_button_style(self.btn_adjust)
+            self._style_fold_btn(self._collapsed)
 
     # ------------------------------------------------------------------
     # 状态
     # ------------------------------------------------------------------
+    @property
+    def text_color(self) -> str:
+        return self._text_color
     @property
     def rect_phys(self) -> Optional[Tuple[int, int, int, int]]:
         return self._rect
@@ -210,7 +237,7 @@ class RegionControlBar(QWidget):
             return
         self._running = running
         self.btn_translate.setText("暂停翻译" if self._running else "开始翻译")
-        self.btn_translate.setStyleSheet(_TRANS_RUN_STYLE if self._running else _BTN_STYLE)
+        self._apply_button_style(self.btn_translate, bold=self._running)
 
     def set_visible_state(self, visible: bool) -> None:
         visible = bool(visible)
@@ -226,7 +253,7 @@ class RegionControlBar(QWidget):
             return
         self._border_visible = visible
         self.btn_border.setText("隐藏边框" if self._border_visible else "显示边框")
-        self.btn_border.setStyleSheet(_BORDER_ON_STYLE if self._border_visible else _BORDER_OFF_STYLE)
+        self._apply_button_style(self.btn_border, bold=self._border_visible)
         if self._border_visible:
             self.btn_border.setToolTip("隐藏当前选区的四边框（虚线框与拖拽手柄）；只影响本选区")
         else:
@@ -238,7 +265,7 @@ class RegionControlBar(QWidget):
         return "展开 ▸"
 
     def _fold_style(self) -> str:
-        return _FOLD_REC_STYLE if self._rec_active else _FOLD_STYLE
+        return self._button_style_sheet(bold=self._rec_active, padding="2px 7px")
 
     def _style_fold_btn(self, collapsed: bool) -> None:
         self.btn_fold.setStyleSheet(self._fold_style())
@@ -279,7 +306,7 @@ class RegionControlBar(QWidget):
         if not active:
             self.btn_record.setEnabled(True)
             self.btn_record.setText("● 录制")
-            self.btn_record.setStyleSheet(_REC_STYLE)
+            self._apply_button_style(self.btn_record, bold=False)
             self.btn_record.setToolTip("开始录制当前选区（F9）")
             self.btn_pause.setEnabled(False)
             self.btn_pause.setText("暂停")
@@ -296,7 +323,7 @@ class RegionControlBar(QWidget):
             if phase == "saving":
                 self.btn_record.setEnabled(False)
                 self.btn_record.setText("保存中…")
-                self.btn_record.setStyleSheet(_REC_STOP_STYLE)
+                self._apply_button_style(self.btn_record, bold=True)
                 self.btn_record.setToolTip("正在保存录制文件，请稍候…")
                 self.btn_pause.setEnabled(False)
                 self.btn_pause.setText("暂停")
@@ -304,7 +331,7 @@ class RegionControlBar(QWidget):
             elif phase == "countdown":
                 self.btn_record.setEnabled(True)
                 self.btn_record.setText("■ 取消")
-                self.btn_record.setStyleSheet(_REC_STOP_STYLE)
+                self._apply_button_style(self.btn_record, bold=True)
                 self.btn_record.setToolTip("取消倒计时并放弃本次录制（F9）")
                 self.btn_pause.setEnabled(False)
                 self.btn_pause.setText("暂停")
@@ -312,7 +339,7 @@ class RegionControlBar(QWidget):
             else:  # recording / paused
                 self.btn_record.setEnabled(True)
                 self.btn_record.setText("■ 停止")
-                self.btn_record.setStyleSheet(_REC_STOP_STYLE)
+                self._apply_button_style(self.btn_record, bold=True)
                 self.btn_record.setToolTip("停止录制并保存文件（F9）")
                 self.btn_pause.setEnabled(True)
                 self.btn_pause.setText("继续" if self._rec_paused else "暂停")
@@ -357,6 +384,9 @@ class RegionControlBar(QWidget):
         # 只有控制条当前可见时才立即重新布局/摆位；隐藏状态下等下次 place() 再按新状态显示
         if self._rect is not None and self.isVisible():
             self.place(self._rect)
+        else:
+            # 即使当前隐藏，也同步折叠/展开文字与样式，保证下次显示或主题切换时状态一致
+            self._style_fold_btn(collapsed)
         if changed and emit:
             self.collapsed_changed.emit(collapsed)
 

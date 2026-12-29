@@ -17,7 +17,7 @@ from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import (QHBoxLayout, QLabel, QPushButton, QWidget)
 
-from . import win32util
+from . import theme, win32util
 from .logging_setup import get_logger
 from .overlay import logical_geometry
 from .qt_widgets import SingleClickButton
@@ -27,15 +27,7 @@ from .recorder import (ANIM_FORMATS, FORMAT_EXT, RecorderThread, RecordSettings,
 
 log = get_logger("recorder_ui")
 
-_BTN_STYLE = (
-    "QPushButton{background:rgba(44,58,76,240);color:#EAF3FF;border:1px solid #4E7DB0;"
-    "border-radius:5px;padding:2px 10px;font-family:'Microsoft YaHei UI';font-size:12px;}"
-    "QPushButton:hover{background:rgba(64,104,150,245);}"
-    "QPushButton:pressed{background:rgba(38,72,110,245);}"
-    "QPushButton:disabled{color:#7C8A9A;border-color:#3A4654;}"
-)
-_STOP_STYLE = _BTN_STYLE.replace("border:1px solid #4E7DB0", "border:1px solid #C0554B") \
-    .replace("rgba(44,58,76,240)", "rgba(120,40,36,240)")
+_BTN_STYLE = ""   # v1.8.3：兼容保留；录制指示条文字/按钮样式由主题色动态生成
 
 
 class RecordingIndicator(QWidget):
@@ -57,20 +49,19 @@ class RecordingIndicator(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 4, 8, 4)
         lay.setSpacing(8)
+        self._text_color = theme.DEFAULT_BAR_TEXT_COLOR
         self.lbl_dot = QLabel("●")
         self.lbl_dot.setStyleSheet("color:#FF5A4E;font-size:15px;background:transparent;")
         self.lbl_dot.setFixedWidth(14)
         self.lbl_text = QLabel("准备录制")
-        self.lbl_text.setStyleSheet(
-            "color:#F2F7FF;font-family:'Microsoft YaHei UI';font-size:13px;font-weight:600;"
-            "background:transparent;")
+        self.lbl_text.setStyleSheet(self._text_style())
         self.btn_pause = SingleClickButton("暂停")
-        self.btn_pause.setStyleSheet(_BTN_STYLE)
+        self.btn_pause.setStyleSheet(self._btn_style(stop=False))
         self.btn_pause.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_pause.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_pause.clicked.connect(self.sig_pause.emit)
         self.btn_stop = SingleClickButton("停止")
-        self.btn_stop.setStyleSheet(_STOP_STYLE)
+        self.btn_stop.setStyleSheet(self._btn_style(stop=True))
         self.btn_stop.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_stop.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_stop.clicked.connect(self.sig_stop.emit)
@@ -84,10 +75,44 @@ class RecordingIndicator(QWidget):
         self._paused = False
         self._excluded = False      # 指示条尽量从录制画面中排除，避免录进工具条
 
+    # ---------- 主题色（v1.8.3：外围边框文字颜色） ----------
+    def _text_style(self) -> str:
+        c = theme.parse_color(self._text_color, theme.DEFAULT_BAR_TEXT_COLOR)
+        return (f"color:{c.name().upper()};font-family:'Microsoft YaHei UI';font-size:13px;"
+                "font-weight:600;background:transparent;")
+
+    def _btn_style(self, stop: bool = False) -> str:
+        c = theme.parse_color(self._text_color, theme.DEFAULT_BAR_TEXT_COLOR)
+        fg = c.name().upper()
+        if stop:
+            bg, hover, pressed, border = ("rgba(120,40,36,240)", "rgba(150,60,52,245)",
+                                          "rgba(92,28,24,245)", "#C0554B")
+        else:
+            bg, hover, pressed, border = ("rgba(44,58,76,240)", "rgba(64,104,150,245)",
+                                          "rgba(38,72,110,245)", "#4E7DB0")
+        return (
+            f"QPushButton{{background:{bg};color:{fg};border:1px solid {border};"
+            "border-radius:5px;padding:2px 10px;font-family:'Microsoft YaHei UI';font-size:12px;}"
+            f"QPushButton:hover{{background:{hover};}}"
+            f"QPushButton:pressed{{background:{pressed};}}"
+            f"QPushButton:disabled{{color:{theme.rgba_css(c, 120)};border-color:#3A4654;}}"
+        )
+
+    def set_theme(self, text_color) -> None:
+        """设置录制指示条文字/按钮文字颜色（设置面板「边框与外围文字颜色」实时生效）。"""
+        new = theme.normalize_hex(text_color, theme.DEFAULT_BAR_TEXT_COLOR)
+        if new == self._text_color:
+            return
+        self._text_color = new
+        self.lbl_text.setStyleSheet(self._text_style())
+        self.btn_pause.setStyleSheet(self._btn_style(stop=False))
+        self.btn_stop.setStyleSheet(self._btn_style(stop=True))
+        self.update()
+
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(QPen(QColor(90, 130, 175, 220), 1))
+        p.setPen(QPen(theme.parse_color(self._text_color, theme.DEFAULT_BAR_TEXT_COLOR, 180), 1))
         p.setBrush(QColor(14, 19, 27, 242))
         p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 9, 9)
 
@@ -167,6 +192,15 @@ class RecordBorder(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self._ok = False
+        self._color_hex = theme.DEFAULT_RECORD_BORDER_COLOR
+
+    def set_color(self, color) -> None:
+        """v1.8.3：录制选区四边框颜色（设置面板可自定义）。"""
+        new = theme.normalize_hex(color, theme.DEFAULT_RECORD_BORDER_COLOR)
+        if new == self._color_hex:
+            return
+        self._color_hex = new
+        self.update()
 
     def place(self, phys_rect: Tuple[int, int, int, int]) -> None:
         geo, _ = logical_geometry(phys_rect)
@@ -189,7 +223,8 @@ class RecordBorder(QWidget):
         # v1.6.1：选区四边框统一为虚线样式（录制中为红色虚线框）
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(QColor(255, 82, 70, 235), 2, Qt.PenStyle.DashLine)
+        color = theme.parse_color(self._color_hex, theme.DEFAULT_RECORD_BORDER_COLOR, 235)
+        pen = QPen(color, 2, Qt.PenStyle.DashLine)
         pen.setDashPattern([6.0, 4.0])
         pen.setCapStyle(Qt.PenCapStyle.FlatCap)
         p.setPen(pen)
@@ -225,6 +260,17 @@ class RecorderController(QObject):
         self._local_border_visible: Optional[bool] = None
         # v1.8.1：逐选区「隐藏选区」时，录制仍继续但隐藏录制指示条与红框（由悬浮框一键控制恢复）
         self._region_hidden = False
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        """v1.8.3：刷新录制边框颜色与录制指示条文字颜色（设置面板应用后实时生效）。"""
+        try:
+            bar_color = self.cfg.get("display.bar_text_color", theme.DEFAULT_BAR_TEXT_COLOR)
+            rec_color = self.cfg.get("display.record_border_color", theme.DEFAULT_RECORD_BORDER_COLOR)
+            self.indicator.set_theme(bar_color)
+            self.border.set_color(rec_color)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("刷新录制主题色失败: %s", exc)
 
     # ---------- 状态 ----------
     @property
